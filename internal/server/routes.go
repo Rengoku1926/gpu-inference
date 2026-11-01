@@ -10,10 +10,13 @@ import (
 	"github.com/Rengoku1926/gpu-inference/internal/middleware"
 )
 
-// Handlers is everything the router needs, built by the app package.
+// Handlers is everything the router needs, built by the app package. Model
+// and Job are nil when this instance doesn't run the api role; health
+// endpoints are always served so every role can be probed.
 type Handlers struct {
 	Health *handler.HealthHandler
 	Model  *handler.ModelHandler
+	Job    *handler.JobHandler
 }
 
 func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.Handler {
@@ -22,9 +25,19 @@ func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.
 	mux.HandleFunc("GET /healthz", h.Health.HandleLiveness)
 	mux.HandleFunc("GET /readyz", h.Health.HandleReadiness)
 
-	mux.HandleFunc("POST /api/v1/models", h.Model.HandleRegister)
-	mux.HandleFunc("GET /api/v1/models", h.Model.HandleList)
-	mux.HandleFunc("GET /api/v1/models/{name}", h.Model.HandleGetByName)
+	if h.Model != nil {
+		mux.HandleFunc("POST /api/v1/models", h.Model.HandleRegister)
+		mux.HandleFunc("GET /api/v1/models", h.Model.HandleList)
+		mux.HandleFunc("GET /api/v1/models/{name}", h.Model.HandleGetByName)
+		mux.HandleFunc("PATCH /api/v1/models/{name}", h.Model.HandleUpdate)
+		mux.HandleFunc("GET /api/v1/models/{name}/replicas", h.Model.HandleListReplicas)
+	}
+
+	if h.Job != nil {
+		mux.HandleFunc("POST /api/v1/models/{name}/jobs", h.Job.HandleSubmit)
+		mux.HandleFunc("GET /api/v1/jobs", h.Job.HandleList)
+		mux.HandleFunc("GET /api/v1/jobs/{id}", h.Job.HandleGet)
+	}
 
 	return middleware.Chain(mux,
 		middleware.RequestID,

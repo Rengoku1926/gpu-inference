@@ -28,6 +28,37 @@ services:
       timeout: 2s
       retries: 15
 
+  # The app itself, only with `--profile app` (make stack). Locally you
+  # normally run it with `make dev` instead.
+  migrate:
+    profiles: [app]
+    build: { context: .., dockerfile: Dockerfile }
+    entrypoint: ["/app/migrate"]
+    environment: &app-env
+      APP_ENV: production
+      LOG_LEVEL: info
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: gpu
+      DB_PASSWORD: gpu
+      DB_NAME: gpu
+      REDIS_ADDR: redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  server:
+    profiles: [app]
+    build: { context: .., dockerfile: Dockerfile }
+    environment:
+      <<: *app-env
+      APP_ROLES: api,worker,reconciler
+    ports:
+      - "8080:8080"
+    stop_grace_period: 30s # longer than WORKER_DRAIN_TIMEOUT so in flight jobs finish
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
 volumes:
   pgdata:
   redisdata:

@@ -47,3 +47,27 @@ func (h *ModelHandler) HandleGetByName(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, m)
 }
+
+func (h *ModelHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
+	var req model.UpdateModelInput
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, r, err)
+		return
+	}
+
+	m, err := h.modelService.UpdateModel(r.Context(), r.PathValue("name"), req)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (h *ModelHandler) HandleListReplicas(w http.ResponseWriter, r *http.Request) {
+	replicas, err := h.modelService.ListReplicas(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, replicas)
+}

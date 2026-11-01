@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -21,8 +23,10 @@ func Load(path string) (*Config, error) {
 
 	cfg := &Config{
 		Primary: Primary{
-			Env:      getEnv("APP_ENV", "development"),
-			LogLevel: getEnv("LOG_LEVEL", "info"),
+			Env:        getEnv("APP_ENV", "development"),
+			LogLevel:   getEnv("LOG_LEVEL", "info"),
+			Roles:      getEnvList("APP_ROLES", "api,worker,reconciler"),
+			InstanceID: getEnv("INSTANCE_ID", defaultInstanceID()),
 		},
 		Server: ServerConfig{
 			Port:               getEnv("SERVER_PORT", "8080"),
@@ -30,7 +34,7 @@ func Load(path string) (*Config, error) {
 			WriteTimeout:       getEnvInt("SERVER_WRITE_TIMEOUT", 30),
 			IdleTimeout:        getEnvInt("SERVER_IDLE_TIMEOUT", 60),
 			ShutdownTimeout:    getEnvInt("SERVER_SHUTDOWN_TIMEOUT", 15),
-			CORSAllowedOrigins: strings.Split(getEnv("SERVER_CORS_ALLOWED_ORIGINS", "http://localhost:3000"), ","),
+			CORSAllowedOrigins: getEnvList("SERVER_CORS_ALLOWED_ORIGINS", "http://localhost:3000"),
 		},
 		Database: DatabaseConfig{
 			Host:            getEnv("DB_HOST", "localhost"),
@@ -49,6 +53,27 @@ func Load(path string) (*Config, error) {
 			Password: getEnv("REDIS_PASSWORD", ""),
 			DB:       getEnvInt("REDIS_DB", 0),
 		},
+		Worker: WorkerConfig{
+			Concurrency:   getEnvInt("WORKER_CONCURRENCY", 8),
+			PollInterval:  getEnvDuration("WORKER_POLL_INTERVAL", 250*time.Millisecond),
+			LeaseDuration: getEnvDuration("WORKER_LEASE_DURATION", 30*time.Second),
+			JobTimeout:    getEnvDuration("WORKER_JOB_TIMEOUT", 2*time.Minute),
+			DrainTimeout:  getEnvDuration("WORKER_DRAIN_TIMEOUT", 20*time.Second),
+			MaxAttempts:   getEnvInt("JOB_MAX_ATTEMPTS", 3),
+			BackoffBase:   getEnvDuration("JOB_BACKOFF_BASE", time.Second),
+			BackoffMax:    getEnvDuration("JOB_BACKOFF_MAX", time.Minute),
+		},
+		Reconciler: ReconcilerConfig{
+			Interval:      getEnvDuration("RECONCILE_INTERVAL", 5*time.Second),
+			ActionTimeout: getEnvDuration("RECONCILE_ACTION_TIMEOUT", 2*time.Minute),
+		},
+		Fake: FakeConfig{
+			FirstTokenLatency:  getEnvDuration("FAKE_FIRST_TOKEN_LATENCY", 50*time.Millisecond),
+			TokenLatency:       getEnvDuration("FAKE_TOKEN_LATENCY", 10*time.Millisecond),
+			EngineFailureRate:  getEnvFloat("FAKE_ENGINE_FAILURE_RATE", 0),
+			ReplicaStartDelay:  getEnvDuration("FAKE_REPLICA_START_DELAY", 500*time.Millisecond),
+			ReplicaFailureRate: getEnvFloat("FAKE_REPLICA_FAILURE_RATE", 0),
+		},
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -59,20 +84,65 @@ func Load(path string) (*Config, error) {
 
 func (c *Config) IsProduction() bool { return c.Primary.Env == "production" }
 
+func (c *Config) HasRole(role string) bool { return slices.Contains(c.Primary.Roles, role) }
+
 func (c *Config) validate() error {
 	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
 	if c.Primary.Env != "development" && c.Primary.Env != "production" {
-		problems = append(problems, "APP_ENV must be development or production")
+		add("APP_ENV must be development or production")
+	}
+	if len(c.Primary.Roles) == 0 {
+		add("APP_ROLES must list at least one of api, worker, reconciler")
+	}
+	for _, role := range c.Primary.Roles {
+		if role != RoleAPI && role != RoleWorker && role != RoleReconciler {
+			add("APP_ROLES has unknown role %q", role)
+		}
 	}
 	if c.Server.Port == "" {
-		problems = append(problems, "SERVER_PORT is required")
+		add("SERVER_PORT is required")
 	}
 	if c.IsProduction() && c.Database.Password == "" {
-		problems = append(problems, "DB_PASSWORD is required in production")
+		add("DB_PASSWORD is required in production")
 	}
 	if c.Database.MinConns > c.Database.MaxConns {
-		problems = append(problems, "DB_MIN_CONNS cannot exceed DB_MAX_CONNS")
+		add("DB_MIN_CONNS cannot exceed DB_MAX_CONNS")
 	}
+
+	w := c.Worker
+	if w.Concurrency < 1 {
+		add("WORKER_CONCURRENCY must be at least 1")
+	}
+	if w.PollInterval <= 0 {
+		add("WORKER_POLL_INTERVAL must be positive")
+	}
+	if w.LeaseDuration < 3*time.Second {
+		add("WORKER_LEASE_DURATION must be at least 3s")
+	}
+	if w.JobTimeout <= 0 || w.DrainTimeout <= 0 {
+		add("WORKER_JOB_TIMEOUT and WORKER_DRAIN_TIMEOUT must be positive")
+	}
+	if w.MaxAttempts < 1 {
+		add("JOB_MAX_ATTEMPTS must be at least 1")
+	}
+	if w.BackoffBase <= 0 || w.BackoffMax < w.BackoffBase {
+		add("JOB_BACKOFF_BASE must be positive and not above JOB_BACKOFF_MAX")
+	}
+	// Workers need enough connections for every in-flight job's lease writes.
+	if c.HasRole(RoleWorker) && c.Database.MaxConns < w.Concurrency+2 {
+		add("DB_MAX_CONNS (%d) must be at least WORKER_CONCURRENCY+2 (%d)", c.Database.MaxConns, w.Concurrency+2)
+	}
+
+	if c.Reconciler.Interval <= 0 || c.Reconciler.ActionTimeout <= 0 {
+		add("RECONCILE_INTERVAL and RECONCILE_ACTION_TIMEOUT must be positive")
+	}
+	if c.Fake.EngineFailureRate < 0 || c.Fake.EngineFailureRate > 1 ||
+		c.Fake.ReplicaFailureRate < 0 || c.Fake.ReplicaFailureRate > 1 {
+		add("FAKE_*_FAILURE_RATE must be between 0 and 1")
+	}
+
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))
 	}
@@ -90,6 +160,14 @@ func (d DatabaseConfig) DSN() string {
 	return u.String()
 }
 
+func defaultInstanceID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	return fmt.Sprintf("%s-%d", host, os.Getpid())
+}
+
 func getEnv(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -104,4 +182,33 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func getEnvFloat(key string, fallback float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return fallback
+}
+
+// getEnvDuration accepts Go durations like 250ms, 30s or 2m.
+func getEnvDuration(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return fallback
+}
+
+func getEnvList(key, fallback string) []string {
+	var out []string
+	for item := range strings.SplitSeq(getEnv(key, fallback), ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

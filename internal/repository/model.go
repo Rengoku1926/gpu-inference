@@ -58,6 +58,21 @@ func (r *ModelRepository) GetByName(ctx context.Context, name string) (*model.Mo
 	return m, nil
 }
 
+func (r *ModelRepository) UpdateDesiredReplicas(ctx context.Context, name string, desired int) (*model.Model, error) {
+	query := `UPDATE models SET desired_replicas = $2, updated_at = now()
+	          WHERE name = $1
+	          RETURNING ` + modelColumns
+
+	m, err := scanModel(r.pool.QueryRow(ctx, query, name, desired))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("%w: model %q", errs.ErrNotFound, name)
+		}
+		return nil, fmt.Errorf("update model %q: %w", name, err)
+	}
+	return m, nil
+}
+
 func (r *ModelRepository) List(ctx context.Context) ([]*model.Model, error) {
 	rows, err := r.pool.Query(ctx, `SELECT `+modelColumns+` FROM models ORDER BY id`)
 	if err != nil {

@@ -26,6 +26,9 @@ func New(env, level string) zerolog.Logger {
 	}
 	zerolog.SetGlobalLevel(lvl)
 	zerolog.TimeFieldFormat = time.RFC3339Nano
+	// Durations (duration=, retry_in=, lease=...) are whole milliseconds.
+	zerolog.DurationFieldUnit = time.Millisecond
+	zerolog.DurationFieldInteger = true
 
 	if env == "development" {
 		return zerolog.New(zerolog.ConsoleWriter{

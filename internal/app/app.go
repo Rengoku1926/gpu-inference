@@ -14,6 +14,9 @@ import (
 	"github.com/Rengoku1926/gpu-inference/internal/config"
 	"github.com/Rengoku1926/gpu-inference/internal/database"
 	"github.com/Rengoku1926/gpu-inference/internal/handler"
+	"github.com/Rengoku1926/gpu-inference/internal/inference"
+	"github.com/Rengoku1926/gpu-inference/internal/provisioner"
+	"github.com/Rengoku1926/gpu-inference/internal/reconciler"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
 	"github.com/Rengoku1926/gpu-inference/internal/server"
 	"github.com/Rengoku1926/gpu-inference/internal/service"
@@ -29,6 +32,8 @@ type App struct {
 }
 
 func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, error) {
+	logger = logger.With().Str("instance_id", cfg.Primary.InstanceID).Logger()
+
 	pool, err := database.Connect(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
@@ -43,19 +48,57 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	logger.Info().Str("addr", cfg.Redis.Address).Msg("connected to redis")
 
 	modelRepo := repository.NewModelRepository(pool)
-	modelService := service.NewModelService(modelRepo, logger)
+	replicaRepo := repository.NewReplicaRepository(pool)
+	jobRepo := repository.NewJobRepository(pool)
 
-	router := server.NewRouter(cfg.Server, logger, server.Handlers{
-		Health: handler.NewHealthHandler(pool, redisClient),
-		Model:  handler.NewModelHandler(modelService),
-	})
+	handlers := server.Handlers{Health: handler.NewHealthHandler(pool, redisClient)}
+	var workers []worker.Worker
+
+	if cfg.HasRole(config.RoleAPI) {
+		modelService := service.NewModelService(modelRepo, replicaRepo, logger)
+		jobService := service.NewJobService(jobRepo, modelRepo, cfg.Worker.MaxAttempts, logger)
+		handlers.Model = handler.NewModelHandler(modelService)
+		handlers.Job = handler.NewJobHandler(jobService)
+	}
+
+	if cfg.HasRole(config.RoleWorker) {
+		engine := inference.NewFakeEngine(inference.FakeConfig{
+			FirstTokenLatency: cfg.Fake.FirstTokenLatency,
+			TokenLatency:      cfg.Fake.TokenLatency,
+			FailureRate:       cfg.Fake.EngineFailureRate,
+		})
+		workers = append(workers, worker.NewPool(worker.PoolConfig{
+			WorkerID:      cfg.Primary.InstanceID,
+			Concurrency:   cfg.Worker.Concurrency,
+			PollInterval:  cfg.Worker.PollInterval,
+			LeaseDuration: cfg.Worker.LeaseDuration,
+			JobTimeout:    cfg.Worker.JobTimeout,
+			DrainTimeout:  cfg.Worker.DrainTimeout,
+			BackoffBase:   cfg.Worker.BackoffBase,
+			BackoffMax:    cfg.Worker.BackoffMax,
+		}, jobRepo, engine, logger))
+	}
+
+	if cfg.HasRole(config.RoleReconciler) {
+		prov := provisioner.NewFake(provisioner.FakeConfig{
+			StartDelay:  cfg.Fake.ReplicaStartDelay,
+			FailureRate: cfg.Fake.ReplicaFailureRate,
+		})
+		workers = append(workers, reconciler.New(reconciler.Config{
+			Interval:      cfg.Reconciler.Interval,
+			JobLease:      cfg.Worker.LeaseDuration,
+			ActionTimeout: cfg.Reconciler.ActionTimeout,
+		}, pool, modelRepo, replicaRepo, jobRepo, prov, logger))
+	}
+
+	logger.Info().Strs("roles", cfg.Primary.Roles).Msg("application built")
 
 	return &App{
 		logger:  logger,
 		pool:    pool,
 		redis:   redisClient,
-		server:  server.New(cfg.Server, logger, router),
-		workers: worker.NewRunner(logger), // queue consumer and reconciler register here
+		server:  server.New(cfg.Server, logger, server.NewRouter(cfg.Server, logger, handlers)),
+		workers: worker.NewRunner(logger, workers...),
 	}, nil
 }
 
