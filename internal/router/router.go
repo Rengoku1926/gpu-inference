@@ -1,0 +1,265 @@
+// Package router sends inference requests to a ready replica of a model. It
+// speaks the OpenAI HTTP API, so the same code talks to Ollama and vLLM.
+package router
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/Rengoku1926/gpu-inference/internal/errs"
+	"github.com/Rengoku1926/gpu-inference/internal/model"
+)
+
+const (
+	chatPath       = "/v1/chat/completions"
+	firstRetryWait = 250 * time.Millisecond
+	maxRetryWait   = 2 * time.Second
+	maxErrorBody   = 64 << 10
+)
+
+type ModelStore interface {
+	GetByName(ctx context.Context, name string) (*model.Model, error)
+}
+
+type ReplicaStore interface {
+	ListByModel(ctx context.Context, modelID int64, activeOnly bool) ([]*model.Replica, error)
+}
+
+type Config struct {
+	StartTimeout   time.Duration     // to get a streaming response started, retries included
+	IdleTimeout    time.Duration     // longest silence allowed inside a stream
+	RequestTimeout time.Duration     // whole request
+	Headers        map[string]string // sent to every replica, e.g. auth tokens
+}
+
+type Router struct {
+	cfg      Config
+	models   ModelStore
+	replicas ReplicaStore
+	client   *http.Client
+	next     atomic.Uint64
+	logger   zerolog.Logger
+}
+
+func New(cfg Config, models ModelStore, replicas ReplicaStore, logger zerolog.Logger) *Router {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.MaxIdleConns = 512
+	transport.MaxIdleConnsPerHost = 256
+	transport.DisableCompression = true // gzip would buffer tokens
+
+	return &Router{
+		cfg:      cfg,
+		models:   models,
+		replicas: replicas,
+		client: &http.Client{
+			Transport: transport,
+			// Following a redirect would leak the auth headers to another host.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		logger: logger.With().Str("component", "router").Logger(),
+	}
+}
+
+// UpstreamError is a response from a replica that retrying won't fix.
+type UpstreamError struct {
+	Status int
+	Body   []byte
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("replica returned %d: %s", e.Status, truncate(e.Body, 300))
+}
+
+// Response is an open response from one replica. Close must be called.
+type Response struct {
+	ReplicaID   int64
+	Attempts    int
+	ContentType string
+	Stream      *Stream
+
+	body   io.ReadCloser
+	cancel context.CancelFunc
+}
+
+// Read exposes the raw body, for responses that aren't streamed.
+func (r *Response) Read(p []byte) (int, error) { return r.body.Read(p) }
+
+func (r *Response) Close() {
+	if r.Stream != nil && r.Stream.done {
+		// Read the few bytes after [DONE], or the connection can't be reused.
+		time.AfterFunc(time.Second, r.cancel)
+		io.Copy(io.Discard, io.LimitReader(r.body, 4<<10))
+	}
+	r.cancel()
+	r.body.Close()
+}
+
+// Open sends body to a ready replica and returns once it starts answering.
+// Until then nothing has reached the client, so refused connections and busy
+// or cold replicas (503) are retried, on another replica if there is one.
+// After that a failure belongs to the caller: tokens can't be unsent.
+func (r *Router) Open(ctx context.Context, modelName string, stream bool, buildBody func(*model.Model) ([]byte, error)) (*Response, error) {
+	m, err := r.models.GetByName(ctx, modelName)
+	if err != nil {
+		return nil, err
+	}
+	if m.DesiredReplicas == 0 {
+		return nil, fmt.Errorf("%w: model %q is scaled to zero", errs.ErrUnavailable, modelName)
+	}
+	body, err := buildBody(m)
+	if err != nil {
+		return nil, err
+	}
+
+	// A response that isn't streamed only starts once generation is done.
+	startTimeout := r.cfg.StartTimeout
+	if !stream {
+		startTimeout = r.cfg.RequestTimeout
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, r.cfg.RequestTimeout)
+	startTimer := time.AfterFunc(startTimeout, cancel)
+
+	resp, rep, attempts, err := r.send(reqCtx, m, body)
+	if err == nil && !startTimer.Stop() {
+		resp.Body.Close()
+		err = context.DeadlineExceeded
+	}
+	if err != nil {
+		startTimer.Stop()
+		timedOut := reqCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err() // the caller gave up
+		}
+		if timedOut {
+			return nil, fmt.Errorf("%w: no replica of %q answered within %s", errs.ErrUnavailable, modelName, startTimeout)
+		}
+		return nil, err
+	}
+
+	out := &Response{
+		ReplicaID:   rep.ID,
+		Attempts:    attempts,
+		ContentType: resp.Header.Get("Content-Type"),
+		body:        resp.Body,
+		cancel:      cancel,
+	}
+	if stream {
+		if !strings.HasPrefix(out.ContentType, "text/event-stream") {
+			out.Close()
+			return nil, fmt.Errorf("replica %d answered with %q, want an event stream", rep.ID, out.ContentType)
+		}
+		out.Stream = newStream(resp.Body, r.cfg.IdleTimeout, cancel)
+	}
+	return out, nil
+}
+
+// send tries replicas in turn until one accepts the request, it fails for
+// good, or ctx ends.
+func (r *Router) send(ctx context.Context, m *model.Model, body []byte) (*http.Response, *model.Replica, int, error) {
+	wait := firstRetryWait
+	attempts := 0
+
+	for {
+		// Listed again on every pass, so a replica that just became ready is used.
+		ready, err := r.ready(ctx, m.ID)
+		if err != nil {
+			return nil, nil, attempts, err
+		}
+
+		start := r.next.Add(1)
+		for i := range ready {
+			rep := ready[(start+uint64(i))%uint64(len(ready))]
+			attempts++
+			resp, err := r.post(ctx, *rep.Endpoint, body)
+			if err == nil && resp.StatusCode == http.StatusOK {
+				return resp, rep, attempts, nil
+			}
+			if ctx.Err() != nil {
+				if resp != nil {
+					resp.Body.Close()
+				}
+				return nil, nil, attempts, ctx.Err()
+			}
+
+			event := r.logger.Warn().Str("model", m.Name).Int64("replica_id", rep.ID).Int("attempt", attempts)
+			if err != nil {
+				event.Err(err).Msg("replica unreachable")
+				continue
+			}
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+			resp.Body.Close()
+			if !retryable(resp.StatusCode) {
+				event.Discard()
+				return nil, nil, attempts, &UpstreamError{Status: resp.StatusCode, Body: msg}
+			}
+			event.Int("status", resp.StatusCode).Msg("replica not accepting requests")
+		}
+
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, nil, attempts, ctx.Err()
+		}
+		wait = min(wait*2, maxRetryWait)
+	}
+}
+
+func (r *Router) post(ctx context.Context, endpoint string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+chatPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range r.cfg.Headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return r.client.Do(req)
+}
+
+func (r *Router) ready(ctx context.Context, modelID int64) ([]*model.Replica, error) {
+	active, err := r.replicas.ListByModel(ctx, modelID, true)
+	if err != nil {
+		return nil, err
+	}
+	var ready []*model.Replica
+	for _, rep := range active {
+		if rep.Status == model.ReplicaStatusReady && rep.Endpoint != nil && isHTTP(*rep.Endpoint) {
+			ready = append(ready, rep)
+		}
+	}
+	return ready, nil
+}
+
+func retryable(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+func isHTTP(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) > n {
+		b = b[:n]
+	}
+	return string(b)
+}

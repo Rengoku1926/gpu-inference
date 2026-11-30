@@ -1,6 +1,6 @@
 // Package reconciler drives actual state towards desired state: it compares
 // each model's desired_replicas with its live replicas and starts or stops
-// the difference, and takes back jobs whose worker died. It is level
+// the difference. The Reaper takes back jobs whose worker died. It is level
 // triggered (every tick looks at the whole picture), so a missed tick or a
 // restart costs nothing.
 package reconciler
@@ -15,6 +15,7 @@ import (
 
 	"github.com/Rengoku1926/gpu-inference/internal/model"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
+	"github.com/Rengoku1926/gpu-inference/internal/worker"
 )
 
 // Arbitrary constant; only one reconciler across all instances holds it.
@@ -23,11 +24,12 @@ const leaderLockID = 727275
 type Provisioner interface {
 	Start(ctx context.Context, m *model.Model, r *model.Replica) (endpoint string, err error)
 	Stop(ctx context.Context, m *model.Model, r *model.Replica) error
+	// Owns reports whether this provisioner manages the endpoint.
+	Owns(endpoint string) bool
 }
 
 type Config struct {
 	Interval      time.Duration
-	JobLease      time.Duration // jobs whose lease is older than this are reaped
 	ActionTimeout time.Duration // per Start/Stop call
 }
 
@@ -36,20 +38,31 @@ type Reconciler struct {
 	pool        *pgxpool.Pool
 	models      *repository.ModelRepository
 	replicas    *repository.ReplicaRepository
-	jobs        *repository.JobRepository
 	provisioner Provisioner
 	logger      zerolog.Logger
+	retries     map[int64]startRetry // by model ID; only touched by Run
 }
 
+// startRetry spaces out attempts for a model whose replicas fail to start.
+type startRetry struct {
+	failures int
+	after    time.Time
+}
+
+const (
+	startBackoffBase = 5 * time.Second
+	startBackoffMax  = 5 * time.Minute
+)
+
 func New(cfg Config, pool *pgxpool.Pool, models *repository.ModelRepository, replicas *repository.ReplicaRepository,
-	jobs *repository.JobRepository, provisioner Provisioner, logger zerolog.Logger) *Reconciler {
+	provisioner Provisioner, logger zerolog.Logger) *Reconciler {
 	return &Reconciler{
 		cfg:         cfg,
 		pool:        pool,
 		models:      models,
 		replicas:    replicas,
-		jobs:        jobs,
 		provisioner: provisioner,
+		retries:     map[int64]startRetry{},
 		logger:      logger.With().Str("component", "reconciler").Logger(),
 	}
 }
@@ -101,10 +114,6 @@ func (r *Reconciler) tick(ctx context.Context) error {
 		}
 	}()
 
-	if err := r.reapJobs(ctx); err != nil {
-		r.logger.Error().Err(err).Msg("failed to reap expired jobs")
-	}
-
 	models, err := r.models.List(ctx)
 	if err != nil {
 		return err
@@ -117,20 +126,13 @@ func (r *Reconciler) tick(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reconciler) reapJobs(ctx context.Context) error {
-	requeued, failed, err := r.jobs.RequeueExpired(ctx, r.cfg.JobLease)
-	if err != nil {
-		return err
-	}
-	if requeued+failed > 0 {
-		r.logger.Warn().Int("requeued", requeued).Int("failed", failed).Msg("reaped jobs with expired leases")
-	}
-	return nil
-}
-
 func (r *Reconciler) reconcileModel(ctx context.Context, m *model.Model) error {
 	active, err := r.replicas.ListByModel(ctx, m.ID, true)
 	if err != nil {
+		return err
+	}
+
+	if active, err = r.dropLost(ctx, m, active); err != nil {
 		return err
 	}
 
@@ -138,12 +140,23 @@ func (r *Reconciler) reconcileModel(ctx context.Context, m *model.Model) error {
 	log := r.logger.With().Str("model", m.Name).Int("desired", m.DesiredReplicas).Int("actual", len(active)).Logger()
 
 	switch {
+	case diff > 0 && time.Now().Before(r.retries[m.ID].after):
+		log.Debug().Msg("waiting before retrying replica start")
 	case diff > 0:
 		log.Info().Int("starting", diff).Msg("scaling up")
 		for range diff {
-			if err := r.startReplica(ctx, m, log); err != nil {
+			started, err := r.startReplica(ctx, m, log)
+			if err != nil {
 				return err
 			}
+			if !started {
+				failures := r.retries[m.ID].failures + 1
+				delay := worker.Backoff(failures, startBackoffBase, startBackoffMax)
+				r.retries[m.ID] = startRetry{failures: failures, after: time.Now().Add(delay)}
+				log.Warn().Int("failures", failures).Dur("retry_in", delay).Msg("backing off replica starts")
+				break
+			}
+			delete(r.retries, m.ID)
 		}
 	case diff < 0:
 		log.Info().Int("stopping", -diff).Msg("scaling down")
@@ -156,15 +169,41 @@ func (r *Reconciler) reconcileModel(ctx context.Context, m *model.Model) error {
 	return nil
 }
 
-func (r *Reconciler) startReplica(ctx context.Context, m *model.Model, log zerolog.Logger) error {
+// dropLost marks replicas that can't be serving as failed, so they get
+// replaced: ones a crashed reconciler never finished starting (starts happen
+// under the leader lock, so none can be in progress now), and ones left by a
+// different backend.
+func (r *Reconciler) dropLost(ctx context.Context, m *model.Model, active []*model.Replica) ([]*model.Replica, error) {
+	var kept []*model.Replica
+	for _, rep := range active {
+		reason := ""
+		switch {
+		case rep.Status != model.ReplicaStatusReady:
+			reason = "start was interrupted"
+		case rep.Endpoint == nil || !r.provisioner.Owns(*rep.Endpoint):
+			reason = "endpoint is not managed by the current backend"
+		}
+		if reason == "" {
+			kept = append(kept, rep)
+			continue
+		}
+		if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusFailed, nil, &reason); err != nil {
+			return nil, err
+		}
+		r.logger.Warn().Str("model", m.Name).Int64("replica_id", rep.ID).Str("reason", reason).Msg("dropped lost replica")
+	}
+	return kept, nil
+}
+
+func (r *Reconciler) startReplica(ctx context.Context, m *model.Model, log zerolog.Logger) (started bool, err error) {
 	rep, err := r.replicas.Create(ctx, m.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	log = log.With().Int64("replica_id", rep.ID).Logger()
 
 	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusStarting, nil, nil); err != nil {
-		return err
+		return false, err
 	}
 
 	actionCtx, cancel := context.WithTimeout(ctx, r.cfg.ActionTimeout)
@@ -175,15 +214,15 @@ func (r *Reconciler) startReplica(ctx context.Context, m *model.Model, log zerol
 	if startErr != nil {
 		msg := startErr.Error()
 		log.Error().Err(startErr).Msg("replica failed to start")
-		// Failed replicas don't count as active, so the next tick replaces it.
-		return r.replicas.UpdateStatus(context.WithoutCancel(ctx), rep.ID, model.ReplicaStatusFailed, nil, &msg)
+		// Failed replicas don't count as active, so a later tick replaces it.
+		return false, r.replicas.UpdateStatus(context.WithoutCancel(ctx), rep.ID, model.ReplicaStatusFailed, nil, &msg)
 	}
 
 	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusReady, &endpoint, nil); err != nil {
-		return err
+		return false, err
 	}
 	log.Info().Str("endpoint", endpoint).Dur("startup", time.Since(start)).Msg("replica ready")
-	return nil
+	return true, nil
 }
 
 func (r *Reconciler) stopReplica(ctx context.Context, m *model.Model, rep *model.Replica, log zerolog.Logger) error {

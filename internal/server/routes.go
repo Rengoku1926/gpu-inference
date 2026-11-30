@@ -11,12 +11,14 @@ import (
 )
 
 // Handlers is everything the router needs, built by the app package. Model
-// and Job are nil when this instance doesn't run the api role; health
+// and Job are nil when this instance doesn't run the api role, and Chat when
+// it doesn't run the router role; health
 // endpoints are always served so every role can be probed.
 type Handlers struct {
 	Health *handler.HealthHandler
 	Model  *handler.ModelHandler
 	Job    *handler.JobHandler
+	Chat   *handler.ChatHandler
 }
 
 func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.Handler {
@@ -37,6 +39,10 @@ func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.
 		mux.HandleFunc("POST /api/v1/models/{name}/jobs", h.Job.HandleSubmit)
 		mux.HandleFunc("GET /api/v1/jobs", h.Job.HandleList)
 		mux.HandleFunc("GET /api/v1/jobs/{id}", h.Job.HandleGet)
+	}
+
+	if h.Chat != nil {
+		mux.HandleFunc("POST /v1/chat/completions", h.Chat.HandleCompletions)
 	}
 
 	return middleware.Chain(mux,

@@ -6,7 +6,7 @@ A small serverless GPU inference platform: register a model, call an endpoint, g
 
 ## Status
 
-Week 1, the CPU skeleton: control plane, Postgres state, durable queue, worker pool, reconciler, HTTP API. Inference and replica startup are faked so every control path works without a GPU; Week 2 swaps in vLLM behind the same interfaces.
+Week 2: an OpenAI-compatible router streams tokens over SSE from any OpenAI-compatible server, on top of the Week 1 control plane, queue, worker pool and reconciler. Tested against Ollama; not yet run against vLLM on a GPU. With `INFERENCE_BACKEND=fake` everything except the router works without a model server.
 
 ## Architecture
 
@@ -15,6 +15,7 @@ Week 1, the CPU skeleton: control plane, Postgres state, durable queue, worker p
 client ──▶  │ api         POST /models/{name}/jobs ──▶ jobs (queued)         │
             │ worker      claim (FOR UPDATE SKIP LOCKED) ─▶ engine ─▶ done    │
             │             lease renewed every lease/3 while running           │
+            │ router      POST /v1/chat/completions ─▶ replica ─▶ SSE tokens  │
             │ reconciler  desired_replicas vs replicas ─▶ provisioner         │
             │             requeue jobs whose lease expired (dead workers)     │
             └────────────────────────────┬──────────────────────────────────┘
@@ -26,6 +27,7 @@ client ──▶  │ api         POST /models/{name}/jobs ──▶ jobs (queue
 - **Retries** use exponential backoff with jitter up to `JOB_MAX_ATTEMPTS`, then the job is marked `failed` with its last error.
 - **Worker pool** runs at most `WORKER_CONCURRENCY` jobs. On SIGTERM it stops claiming, lets in-flight jobs finish for `WORKER_DRAIN_TIMEOUT`, then hands the rest back to the queue without using up an attempt.
 - **Reconciler** is level-triggered and leader-elected with a Postgres advisory lock, so any number of instances can run the role safely.
+- **Router** retries on another replica until one starts answering, never after. A stream that breaks ends with an error event and no `[DONE]`; a client that leaves cancels its generation.
 - **Idempotent submits** with an `Idempotency-Key` header.
 
 ## Layout
@@ -39,8 +41,9 @@ internal/service      validation and business rules
 internal/repository   SQL only (job.go is the queue)
 internal/worker       Worker interface, runner, job pool, backoff
 internal/reconciler   desired vs actual replicas, lease reaper
-internal/inference    engines (fake now, vLLM in Week 2)
-internal/provisioner  replica start/stop (fake now)
+internal/inference    engines for queued jobs (fake, OpenAI-compatible)
+internal/router       picks a replica, retries, reads its token stream
+internal/provisioner  replicas (fake, or static: servers that already exist)
 internal/middleware   request ID, logging, panic recovery, CORS
 internal/database     Postgres, Redis, migrations
 ```
@@ -49,18 +52,22 @@ internal/database     Postgres, Redis, migrations
 
 ```bash
 cp .env.example .env.local
+ollama pull gemma:2b
 make up          # postgres + redis in docker
 make migrate
 make dev         # hot reload (or: make run)
 ```
 
-Or everything in containers: `make stack`.
+`hf_repo` is the name the model server knows the model by. Or everything in containers with the fake backend, so no chat endpoint: `make stack`.
 
 ```bash
 curl -X POST localhost:8080/api/v1/models \
-  -d '{"name":"qwen-7b","image":"vllm/vllm-openai","hf_repo":"Qwen/Qwen2.5-7B-Instruct","desired_replicas":1}'
+  -d '{"name":"gemma","image":"ollama","hf_repo":"gemma:2b","desired_replicas":1}'
 
-curl -X POST localhost:8080/api/v1/models/qwen-7b/jobs \
+curl -N -X POST localhost:8080/v1/chat/completions \
+  -d '{"model":"gemma","stream":true,"messages":[{"role":"user","content":"hello"}]}'
+
+curl -X POST localhost:8080/api/v1/models/gemma/jobs \
   -H 'Idempotency-Key: demo-1' -d '{"prompt":"hello","max_tokens":32}'
 
 curl localhost:8080/api/v1/jobs/1
@@ -78,6 +85,7 @@ curl localhost:8080/api/v1/jobs/1
 | PATCH | `/api/v1/models/{name}` | set `desired_replicas`; the reconciler scales |
 | GET | `/api/v1/models/{name}/replicas` | replicas and their status |
 | POST | `/api/v1/models/{name}/jobs` | submit `{prompt, max_tokens}`; 202 new, 200 idempotent repeat |
+| POST | `/v1/chat/completions` | OpenAI chat API, streaming or not; `router` role |
 | GET | `/api/v1/jobs/{id}` | job status and result |
 | GET | `/api/v1/jobs?status=&limit=` | newest jobs first |
 

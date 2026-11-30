@@ -9,6 +9,7 @@ type Config struct {
 	Redis      RedisConfig
 	Worker     WorkerConfig
 	Reconciler ReconcilerConfig
+	Inference  InferenceConfig
 	Fake       FakeConfig
 }
 
@@ -17,6 +18,7 @@ const (
 	RoleAPI        = "api"
 	RoleWorker     = "worker"
 	RoleReconciler = "reconciler"
+	RoleRouter     = "router"
 )
 
 type Primary struct {
@@ -29,7 +31,7 @@ type Primary struct {
 type ServerConfig struct {
 	Port               string
 	ReadTimeout        int // seconds
-	WriteTimeout       int // seconds; 0 disables it, which token streaming will need
+	WriteTimeout       int // seconds; token streaming sets its own deadlines
 	IdleTimeout        int // seconds
 	ShutdownTimeout    int // seconds
 	CORSAllowedOrigins []string
@@ -70,7 +72,21 @@ type ReconcilerConfig struct {
 	ActionTimeout time.Duration
 }
 
-// FakeConfig tunes the stand-in engine and provisioner used until GPUs arrive.
+const (
+	BackendFake   = "fake"
+	BackendOpenAI = "openai" // any OpenAI-compatible server: vLLM, Ollama
+)
+
+type InferenceConfig struct {
+	Backend        string
+	Endpoints      []string          // base URLs without /v1, one per replica
+	Headers        map[string]string // sent to endpoints; may hold secrets, don't log
+	StartTimeout   time.Duration
+	IdleTimeout    time.Duration
+	RequestTimeout time.Duration
+}
+
+// FakeConfig tunes the stand-in engine and provisioner (INFERENCE_BACKEND=fake).
 type FakeConfig struct {
 	FirstTokenLatency  time.Duration
 	TokenLatency       time.Duration

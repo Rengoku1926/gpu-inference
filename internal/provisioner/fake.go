@@ -1,6 +1,5 @@
 // Package provisioner starts and stops model replicas. The fake one stands
-// in until there are real GPUs to rent (Week 2) and a cluster to schedule on
-// (Week 8).
+// in when there is no model server; Static uses servers that already exist.
 package provisioner
 
 import (
@@ -8,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/Rengoku1926/gpu-inference/internal/model"
@@ -43,6 +43,8 @@ func (f *Fake) Start(ctx context.Context, m *model.Model, r *model.Replica) (str
 	}
 	return fmt.Sprintf("fake://%s/replica-%d", m.Name, r.ID), nil
 }
+
+func (f *Fake) Owns(endpoint string) bool { return strings.HasPrefix(endpoint, "fake://") }
 
 func (f *Fake) Stop(ctx context.Context, m *model.Model, r *model.Replica) error {
 	return ctx.Err()

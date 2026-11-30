@@ -1,6 +1,5 @@
-// Package inference holds the engines that turn a job into tokens. Week 1
-// only has the fake engine; Week 2 adds the vLLM client behind the same
-// interface.
+// Package inference holds the engines that turn a job into tokens: a fake
+// one for work without a model server, and one for OpenAI-compatible servers.
 package inference
 
 import (

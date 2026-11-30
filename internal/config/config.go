@@ -67,6 +67,13 @@ func Load(path string) (*Config, error) {
 			Interval:      getEnvDuration("RECONCILE_INTERVAL", 5*time.Second),
 			ActionTimeout: getEnvDuration("RECONCILE_ACTION_TIMEOUT", 2*time.Minute),
 		},
+		Inference: InferenceConfig{
+			Backend:        getEnv("INFERENCE_BACKEND", BackendFake),
+			Endpoints:      getEnvList("INFERENCE_ENDPOINTS", ""),
+			StartTimeout:   getEnvDuration("UPSTREAM_START_TIMEOUT", time.Minute),
+			IdleTimeout:    getEnvDuration("UPSTREAM_IDLE_TIMEOUT", time.Minute),
+			RequestTimeout: getEnvDuration("UPSTREAM_REQUEST_TIMEOUT", 5*time.Minute),
+		},
 		Fake: FakeConfig{
 			FirstTokenLatency:  getEnvDuration("FAKE_FIRST_TOKEN_LATENCY", 50*time.Millisecond),
 			TokenLatency:       getEnvDuration("FAKE_TOKEN_LATENCY", 10*time.Millisecond),
@@ -74,6 +81,18 @@ func Load(path string) (*Config, error) {
 			ReplicaStartDelay:  getEnvDuration("FAKE_REPLICA_START_DELAY", 500*time.Millisecond),
 			ReplicaFailureRate: getEnvFloat("FAKE_REPLICA_FAILURE_RATE", 0),
 		},
+	}
+
+	for i, e := range cfg.Inference.Endpoints {
+		cfg.Inference.Endpoints[i] = strings.TrimRight(e, "/")
+	}
+	cfg.Inference.Headers = map[string]string{}
+	for _, item := range getEnvList("UPSTREAM_HEADERS", "") {
+		name, value, ok := strings.Cut(item, "=")
+		if !ok || name == "" || value == "" {
+			return nil, errors.New("invalid config: UPSTREAM_HEADERS must look like Name=value,Name=value")
+		}
+		cfg.Inference.Headers[name] = value
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -94,10 +113,10 @@ func (c *Config) validate() error {
 		add("APP_ENV must be development or production")
 	}
 	if len(c.Primary.Roles) == 0 {
-		add("APP_ROLES must list at least one of api, worker, reconciler")
+		add("APP_ROLES must list at least one of api, worker, reconciler, router")
 	}
 	for _, role := range c.Primary.Roles {
-		if role != RoleAPI && role != RoleWorker && role != RoleReconciler {
+		if role != RoleAPI && role != RoleWorker && role != RoleReconciler && role != RoleRouter {
 			add("APP_ROLES has unknown role %q", role)
 		}
 	}
@@ -138,6 +157,30 @@ func (c *Config) validate() error {
 	if c.Reconciler.Interval <= 0 || c.Reconciler.ActionTimeout <= 0 {
 		add("RECONCILE_INTERVAL and RECONCILE_ACTION_TIMEOUT must be positive")
 	}
+
+	in := c.Inference
+	switch in.Backend {
+	case BackendFake:
+		if c.HasRole(RoleRouter) {
+			add("the router role needs INFERENCE_BACKEND=openai")
+		}
+	case BackendOpenAI:
+		if len(in.Endpoints) == 0 && c.HasRole(RoleReconciler) {
+			add("INFERENCE_ENDPOINTS is required with INFERENCE_BACKEND=openai")
+		}
+		for _, e := range in.Endpoints {
+			u, err := url.Parse(e)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.HasSuffix(u.Path, "/v1") {
+				add("INFERENCE_ENDPOINTS has invalid URL %q (want http(s)://host, without /v1)", e)
+			}
+		}
+		if in.StartTimeout <= 0 || in.IdleTimeout <= 0 || in.RequestTimeout < in.StartTimeout {
+			add("UPSTREAM_* timeouts must be positive, and UPSTREAM_REQUEST_TIMEOUT not below UPSTREAM_START_TIMEOUT")
+		}
+	default:
+		add("INFERENCE_BACKEND must be fake or openai")
+	}
+
 	if c.Fake.EngineFailureRate < 0 || c.Fake.EngineFailureRate > 1 ||
 		c.Fake.ReplicaFailureRate < 0 || c.Fake.ReplicaFailureRate > 1 {
 		add("FAKE_*_FAILURE_RATE must be between 0 and 1")

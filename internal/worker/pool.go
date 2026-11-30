@@ -24,7 +24,7 @@ type Queue interface {
 	Release(ctx context.Context, id int64, workerID string) error
 }
 
-// Engine runs one job. The fake engine stands in until vLLM arrives in Week 2.
+// Engine runs one job. See the inference package for implementations.
 type Engine interface {
 	Generate(ctx context.Context, job *model.Job) ([]byte, error)
 }

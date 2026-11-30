@@ -18,6 +18,7 @@ import (
 	"github.com/Rengoku1926/gpu-inference/internal/provisioner"
 	"github.com/Rengoku1926/gpu-inference/internal/reconciler"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
+	"github.com/Rengoku1926/gpu-inference/internal/router"
 	"github.com/Rengoku1926/gpu-inference/internal/server"
 	"github.com/Rengoku1926/gpu-inference/internal/service"
 	"github.com/Rengoku1926/gpu-inference/internal/worker"
@@ -54,6 +55,32 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	handlers := server.Handlers{Health: handler.NewHealthHandler(pool, redisClient)}
 	var workers []worker.Worker
 
+	var engine worker.Engine = inference.NewFakeEngine(inference.FakeConfig{
+		FirstTokenLatency: cfg.Fake.FirstTokenLatency,
+		TokenLatency:      cfg.Fake.TokenLatency,
+		FailureRate:       cfg.Fake.EngineFailureRate,
+	})
+	var prov reconciler.Provisioner = provisioner.NewFake(provisioner.FakeConfig{
+		StartDelay:  cfg.Fake.ReplicaStartDelay,
+		FailureRate: cfg.Fake.ReplicaFailureRate,
+	})
+	if cfg.Inference.Backend == config.BackendOpenAI {
+		rt := router.New(router.Config{
+			StartTimeout:   cfg.Inference.StartTimeout,
+			IdleTimeout:    cfg.Inference.IdleTimeout,
+			RequestTimeout: cfg.Inference.RequestTimeout,
+			Headers:        cfg.Inference.Headers,
+		}, modelRepo, replicaRepo, logger)
+		engine = inference.NewOpenAIEngine(rt)
+		prov = provisioner.NewStatic(provisioner.StaticConfig{
+			Endpoints: cfg.Inference.Endpoints,
+			Headers:   cfg.Inference.Headers,
+		}, replicaRepo)
+		if cfg.HasRole(config.RoleRouter) {
+			handlers.Chat = handler.NewChatHandler(rt)
+		}
+	}
+
 	if cfg.HasRole(config.RoleAPI) {
 		modelService := service.NewModelService(modelRepo, replicaRepo, logger)
 		jobService := service.NewJobService(jobRepo, modelRepo, cfg.Worker.MaxAttempts, logger)
@@ -62,11 +89,6 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	}
 
 	if cfg.HasRole(config.RoleWorker) {
-		engine := inference.NewFakeEngine(inference.FakeConfig{
-			FirstTokenLatency: cfg.Fake.FirstTokenLatency,
-			TokenLatency:      cfg.Fake.TokenLatency,
-			FailureRate:       cfg.Fake.EngineFailureRate,
-		})
 		workers = append(workers, worker.NewPool(worker.PoolConfig{
 			WorkerID:      cfg.Primary.InstanceID,
 			Concurrency:   cfg.Worker.Concurrency,
@@ -80,15 +102,11 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	}
 
 	if cfg.HasRole(config.RoleReconciler) {
-		prov := provisioner.NewFake(provisioner.FakeConfig{
-			StartDelay:  cfg.Fake.ReplicaStartDelay,
-			FailureRate: cfg.Fake.ReplicaFailureRate,
-		})
 		workers = append(workers, reconciler.New(reconciler.Config{
 			Interval:      cfg.Reconciler.Interval,
-			JobLease:      cfg.Worker.LeaseDuration,
 			ActionTimeout: cfg.Reconciler.ActionTimeout,
-		}, pool, modelRepo, replicaRepo, jobRepo, prov, logger))
+		}, pool, modelRepo, replicaRepo, prov, logger),
+			reconciler.NewReaper(cfg.Reconciler.Interval, cfg.Worker.LeaseDuration, jobRepo, logger))
 	}
 
 	logger.Info().Strs("roles", cfg.Primary.Roles).Msg("application built")
