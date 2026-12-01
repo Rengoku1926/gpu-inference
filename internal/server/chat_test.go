@@ -19,6 +19,7 @@ import (
 	"github.com/Rengoku1926/gpu-inference/internal/errs"
 	"github.com/Rengoku1926/gpu-inference/internal/handler"
 	"github.com/Rengoku1926/gpu-inference/internal/inference"
+	"github.com/Rengoku1926/gpu-inference/internal/metrics"
 	"github.com/Rengoku1926/gpu-inference/internal/model"
 	"github.com/Rengoku1926/gpu-inference/internal/router"
 	"github.com/Rengoku1926/gpu-inference/internal/server"
@@ -60,9 +61,11 @@ func newRouter(endpoints ...string) *router.Router {
 // the streams in these tests.
 func serve(t *testing.T, rt *router.Router) string {
 	t.Helper()
+	m := metrics.New(nil, zerolog.Nop())
 	srv := httptest.NewUnstartedServer(server.NewRouter(config.ServerConfig{}, zerolog.Nop(), server.Handlers{
-		Health: handler.NewHealthHandler(nil, nil),
-		Chat:   handler.NewChatHandler(rt),
+		Health:  handler.NewHealthHandler(nil, nil),
+		Chat:    handler.NewChatHandler(rt, &m.Chat),
+		Metrics: m.Handler(),
 	}))
 	srv.Config.ReadTimeout = 200 * time.Millisecond
 	srv.Config.WriteTimeout = 200 * time.Millisecond

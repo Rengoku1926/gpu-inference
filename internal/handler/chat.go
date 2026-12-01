@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/Rengoku1926/gpu-inference/internal/errs"
+	"github.com/Rengoku1926/gpu-inference/internal/metrics"
 	"github.com/Rengoku1926/gpu-inference/internal/middleware"
 	"github.com/Rengoku1926/gpu-inference/internal/model"
 	"github.com/Rengoku1926/gpu-inference/internal/router"
@@ -27,23 +28,35 @@ const statusClientClosed = 499
 
 // ChatHandler serves the OpenAI chat API, streaming tokens as they arrive.
 type ChatHandler struct {
-	router *router.Router
+	router  *router.Router
+	metrics *metrics.Chat
 }
 
-func NewChatHandler(r *router.Router) *ChatHandler {
-	return &ChatHandler{router: r}
+func NewChatHandler(r *router.Router, m *metrics.Chat) *ChatHandler {
+	return &ChatHandler{router: r, metrics: m}
 }
 
 func (h *ChatHandler) HandleCompletions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	outcome := metrics.OutcomeError // unless a path below says otherwise
+	h.metrics.InFlight.Inc()
+	defer func() {
+		h.metrics.InFlight.Dec()
+		h.metrics.Requests.WithLabelValues(outcome).Inc()
+	}()
+	fail := func(err error) {
+		outcome = outcomeOf(r, err)
+		writeChatError(w, r, err)
+	}
+
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		writeChatError(w, r, fmt.Errorf("%w: cannot read body: %s", errs.ErrValidation, err.Error()))
+		fail(fmt.Errorf("%w: cannot read body: %s", errs.ErrValidation, err.Error()))
 		return
 	}
 	req, err := service.ParseChatRequest(body)
 	if err != nil {
-		writeChatError(w, r, err)
+		fail(err)
 		return
 	}
 
@@ -56,18 +69,20 @@ func (h *ChatHandler) HandleCompletions(w http.ResponseWriter, r *http.Request) 
 	})
 	if err != nil {
 		rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-		writeChatError(w, r, err)
+		fail(err)
 		return
 	}
 	defer resp.Close()
+	h.metrics.Retries.WithLabelValues(req.Model).Add(float64(resp.Attempts - 1))
 
 	if !req.Stream {
 		data, err := io.ReadAll(resp)
 		rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 		if err != nil {
-			writeChatError(w, r, err)
+			fail(err)
 			return
 		}
+		outcome = metrics.OutcomeOK
 		w.Header().Set("Content-Type", resp.ContentType)
 		w.Write(data)
 		return
@@ -78,7 +93,12 @@ func (h *ChatHandler) HandleCompletions(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("X-Accel-Buffering", "no") // nginx would hold tokens back
 	w.WriteHeader(http.StatusOK)
 
-	ttft, chunks, err := relay(w, rc, resp.Stream, start)
+	first, last, chunks, err := relay(w, rc, resp.Stream)
+	h.metrics.Finish(req.Model, start, first, last, chunks)
+	var ttft time.Duration
+	if chunks > 0 {
+		ttft = first.Sub(start)
+	}
 
 	log := zerolog.Ctx(r.Context()).With().
 		Str("model", req.Model).
@@ -90,10 +110,13 @@ func (h *ChatHandler) HandleCompletions(w http.ResponseWriter, r *http.Request) 
 		Logger()
 	switch {
 	case err == nil:
+		outcome = metrics.OutcomeOK
 		log.Info().Msg("stream finished")
 	case r.Context().Err() != nil || errors.Is(err, errClientWrite):
+		outcome = metrics.OutcomeClientGone
 		log.Info().Msg("client disconnected, generation cancelled")
 	default:
+		outcome = metrics.OutcomeCut
 		log.Error().Err(err).Msg("stream failed")
 		// 200 is already sent, so the error goes in-band and [DONE] is left
 		// out: a client can't mistake a cut answer for a complete one.
@@ -107,29 +130,45 @@ func (h *ChatHandler) HandleCompletions(w http.ResponseWriter, r *http.Request) 
 var errClientWrite = errors.New("write to client failed")
 
 // relay forwards events one by one, flushing each so it isn't buffered.
-func relay(w io.Writer, rc *http.ResponseController, s *router.Stream, start time.Time) (ttft time.Duration, chunks int, err error) {
+func relay(w io.Writer, rc *http.ResponseController, s *router.Stream) (first, last time.Time, chunks int, err error) {
 	for {
 		ev, err := s.Next()
 		if err != nil {
-			return ttft, chunks, err
+			return first, last, chunks, err
 		}
 		rc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", ev.Data); err != nil {
-			return ttft, chunks, errors.Join(errClientWrite, err)
+			return first, last, chunks, errors.Join(errClientWrite, err)
 		}
 		if err := rc.Flush(); err != nil {
-			return ttft, chunks, errors.Join(errClientWrite, err)
+			return first, last, chunks, errors.Join(errClientWrite, err)
 		}
 		if ev.HasToken {
-			chunks++
-			if chunks == 1 {
-				ttft = time.Since(start)
+			last = time.Now()
+			if chunks == 0 {
+				first = last
 			}
+			chunks++
 		}
 		if ev.Done {
-			return ttft, chunks, nil
+			return first, last, chunks, nil
 		}
 	}
+}
+
+func outcomeOf(r *http.Request, err error) string {
+	var upstream *router.UpstreamError
+	switch {
+	case r.Context().Err() != nil:
+		return metrics.OutcomeClientGone
+	case errors.Is(err, errs.ErrValidation), errors.Is(err, errs.ErrNotFound):
+		return metrics.OutcomeRejected
+	case errors.Is(err, errs.ErrUnavailable):
+		return metrics.OutcomeNoReplica
+	case errors.As(err, &upstream) && (upstream.Status == http.StatusBadRequest || upstream.Status == http.StatusUnprocessableEntity):
+		return metrics.OutcomeRejected
+	}
+	return metrics.OutcomeError
 }
 
 type chatError struct {

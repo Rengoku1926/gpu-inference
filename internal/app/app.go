@@ -15,6 +15,7 @@ import (
 	"github.com/Rengoku1926/gpu-inference/internal/database"
 	"github.com/Rengoku1926/gpu-inference/internal/handler"
 	"github.com/Rengoku1926/gpu-inference/internal/inference"
+	"github.com/Rengoku1926/gpu-inference/internal/metrics"
 	"github.com/Rengoku1926/gpu-inference/internal/provisioner"
 	"github.com/Rengoku1926/gpu-inference/internal/reconciler"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
@@ -52,7 +53,8 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	replicaRepo := repository.NewReplicaRepository(pool)
 	jobRepo := repository.NewJobRepository(pool)
 
-	handlers := server.Handlers{Health: handler.NewHealthHandler(pool, redisClient)}
+	metric := metrics.New(pool, logger)
+	handlers := server.Handlers{Health: handler.NewHealthHandler(pool, redisClient), Metrics: metric.Handler()}
 	var workers []worker.Worker
 
 	var engine worker.Engine = inference.NewFakeEngine(inference.FakeConfig{
@@ -77,7 +79,7 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 			Headers:   cfg.Inference.Headers,
 		}, replicaRepo)
 		if cfg.HasRole(config.RoleRouter) {
-			handlers.Chat = handler.NewChatHandler(rt)
+			handlers.Chat = handler.NewChatHandler(rt, &metric.Chat)
 		}
 	}
 

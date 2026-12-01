@@ -162,7 +162,7 @@ func (r *Router) Open(ctx context.Context, modelName string, stream bool, buildB
 			out.Close()
 			return nil, fmt.Errorf("replica %d answered with %q, want an event stream", rep.ID, out.ContentType)
 		}
-		out.Stream = newStream(resp.Body, r.cfg.IdleTimeout, cancel)
+		out.Stream = NewStream(resp.Body, r.cfg.IdleTimeout, cancel)
 	}
 	return out, nil
 }

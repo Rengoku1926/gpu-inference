@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: platform
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+
+  # vLLM reports its own queue, batch and KV cache. Add servers in
+  # targets/vllm.yml; Ollama has no metrics endpoint.
+  - job_name: vllm
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/*.yml"]

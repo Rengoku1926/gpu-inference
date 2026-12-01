@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Benchmark report</title>
+<style>
+:root{color-scheme:light;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--grid:#e4e3df;--s0:#2a78d6;--s1:#eb6834;--s2:#1baf7a}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--grid:#383835;--s0:#3987e5;--s1:#d95926;--s2:#199e70}}
+body{margin:0 auto;max-width:1120px;padding:24px 16px;background:var(--surface);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 4px}h3{font-size:14px;margin:0}
+p,li{color:var(--ink2);margin:4px 0}.bar{display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin:16px 0}
+.key{display:inline-flex;align-items:center;gap:6px}.key i{width:10px;height:10px;border-radius:50%}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:24px;margin-top:12px}
+figure{margin:0;position:relative}svg{width:100%;display:block}text{fill:var(--ink2);font-size:11px}
+.tip{position:absolute;top:24px;pointer-events:none;background:var(--surface);border:1px solid var(--grid);border-radius:6px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap}
+.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;width:100%}
+th,td{padding:4px 8px;text-align:right;border-bottom:1px solid var(--grid);white-space:nowrap}th:first-child,td:first-child{text-align:left}
+</style></head><body>
+<h1>Benchmark report</h1><div id="meta"></div>
+<div class="bar"><label>Prompt length <select id="prompt"></select></label><span id="legend" class="bar" style="margin:0"></span></div>
+<div id="out"></div>
+<script>
+const R = {{.}};
+const $=id=>document.getElementById(id), el=(t,a={},txt)=>{const e=document.createElement(t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
+const sv=(t,a={},txt)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
+const fmt=v=>v>=100?Math.round(v).toLocaleString('en-US'):v>=10?v.toFixed(1):(+v.toFixed(2)).toString();
+const ul=el('ul');
+for(const r of R){ul.append(el('li',{},`${r.label}: ${r.model} at ${r.url}, ${r.host}, ${r.started_at.slice(0,16)}, up to ${r.max_tokens} output tokens, SLO TTFT ≤ ${r.slo.ttft_ns/1e6} ms and TPOT ≤ ${r.slo.tpot_ns/1e6} ms${r.note?'. '+r.note:''}${r.complete?'':'. INTERRUPTED, partial results'}`))}
+$('meta').append(ul);
+R.forEach((r,i)=>{const k=el('span',{class:'key'});k.append(el('i',{style:`background:var(--s${i})`}),document.createTextNode(r.label));$('legend').append(k)});
+const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
+const prompts=[...new Set(R.flatMap(r=>r.points.map(p=>p.prompt_target)))].sort((a,b)=>a-b);
+for(const p of prompts)$('prompt').append(el('option',{value:p},`~${Math.round(avg(R.flatMap(r=>r.points).filter(q=>q.prompt_target===p&&q.mean_prompt_tokens).map(q=>q.mean_prompt_tokens)))} tokens`));
+function ticks(max){const raw=max/4,m=10**Math.floor(Math.log10(raw)),s=[1,2,2.5,5,10].map(x=>x*m).find(x=>x>=raw);const t=[];for(let v=0;v<max+s*.999;v+=s)t.push(+v.toPrecision(6));return t}
+function chart(title,unit,xl,series){
+  const f=el('figure');f.append(el('h3',{},title));const W=360,H=220,L=48,B=34,T=12,Rt=12,s=sv('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':title});
+  const xs=[...new Set(series.flatMap(q=>q.pts.map(p=>p[0])))].sort((a,b)=>a-b);
+  const yt=ticks(Math.max(...series.flatMap(q=>q.pts.map(p=>p[1])),1e-9)),ym=yt.at(-1);
+  const X=v=>L+(xs.length<2?.5:(v-xs[0])/(xs.at(-1)-xs[0]))*(W-L-Rt-12)+6,Y=v=>H-B-v/ym*(H-B-T);
+  for(const t of yt){s.append(sv('line',{x1:L,x2:W-Rt,y1:Y(t),y2:Y(t),stroke:'var(--grid)'}),sv('text',{x:L-6,y:Y(t)+4,'text-anchor':'end'},fmt(t)))}
+  for(const x of xs)s.append(sv('text',{x:X(x),y:H-B+15,'text-anchor':'middle'},x));
+  s.append(sv('text',{x:(W+L)/2,y:H-3,'text-anchor':'middle'},xl));
+  const cross=sv('line',{y1:T,y2:H-B,stroke:'var(--ink2)',visibility:'hidden'});s.append(cross);
+  for(const q of series){const c=`var(--s${q.i})`;s.append(sv('polyline',{points:q.pts.map(p=>X(p[0])+','+Y(p[1])).join(' '),fill:'none',stroke:c,'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'}));
+    for(const p of q.pts)s.append(sv('circle',{cx:X(p[0]),cy:Y(p[1]),r:4,fill:c,stroke:'var(--surface)','stroke-width':2}))}
+  const tip=el('div',{class:'tip'});
+  s.addEventListener('pointermove',e=>{const b=s.getBoundingClientRect(),px=(e.clientX-b.left)/b.width*W;const x=xs.reduce((a,v)=>Math.abs(X(v)-px)<Math.abs(X(a)-px)?v:a);
+    cross.setAttribute('x1',X(x));cross.setAttribute('x2',X(x));cross.setAttribute('visibility','visible');tip.replaceChildren(el('b',{},`${xl}: ${x}`));
+    for(const q of series){const p=q.pts.find(p=>p[0]===x);if(p){const d=el('div',{class:'key'});d.append(el('i',{style:`background:var(--s${q.i})`}),document.createTextNode(`${q.name}: ${fmt(p[1])} ${unit}`));const row=el('div');row.append(d);tip.append(row)}}
+    tip.style.display='block';const l=X(x)/W*b.width;tip.style.left=(l>b.width/2?Math.max(0,l-tip.offsetWidth-10):l+10)+'px'});
+  s.addEventListener('pointerleave',()=>{tip.style.display='none';cross.setAttribute('visibility','hidden')});
+  f.append(s,tip);return f}
+function draw(){
+  const P=+$('prompt').value,out=$('out');out.replaceChildren();
+  for(const [mode,head,xk,xl,why] of [['closed','Closed loop: how much can it do?','concurrency','Concurrent requests','Each client waits for its answer before sending again.'],['open','Open loop: what do users feel?','rate_per_s','Offered requests/s','Requests arrive at random times whether or not the server keeps up.']]){
+    const S=f=>R.map((r,i)=>({i,name:r.label,pts:r.points.filter(p=>p.mode===mode&&p.prompt_target===P&&p.requests>p.errors).map(p=>[p[xk],f(p)]).sort((a,b)=>a[0]-b[0])})).filter(q=>q.pts.length);
+    if(!S(()=>0).length)continue;
+    out.append(el('h2',{},head),el('p',{},why));const g=el('div',{class:'grid'});
+    const few=R.some(r=>r.points.some(p=>p.mode===mode&&p.prompt_target===P&&p.requests-p.errors<100)),tail=few?'slowest request':'p99';
+    const C=[['Output throughput (tokens/s)','tok/s',p=>p.output_tokens_per_s],['TTFT p50 (ms)','ms',p=>p.ttft_ms.p50],[`TTFT ${tail} (ms)`,'ms',p=>p.ttft_ms.p99],['Time per output token p50 (ms)','ms',p=>p.tpot_ms.p50],[`End to end ${tail} (ms)`,'ms',p=>p.e2e_ms.p99],['Goodput (requests/s inside the SLO)','req/s',p=>p.goodput_per_s]];
+    for(const [t,u,f] of C)g.append(chart(t,u,xl,S(f)));out.append(g)}
+  out.append(el('h2',{},'All numbers'),el('p',{},'p99 is marked * below 100 successful requests: there it is just the slowest one. Latencies leave out failed requests. Unfinished counts requests still running when the last one was due. Control TTFT is the same light check before every point: if it moves, the machine changed speed.'));
+  const d=el('div',{class:'scroll'}),t=el('table'),h=el('tr');for(const c of ['Run','Load','Prompt tok','Output tok','Requests','Errors','Unfinished','TTFT p50','TTFT p99','TPOT p50','TPOT p99','E2E p99','tok/s','Goodput/s','Control TTFT'])h.append(el('th',{},c));t.append(h);
+  for(const r of R)for(const p of r.points.filter(p=>p.prompt_target===P).sort((a,b)=>a.mode.localeCompare(b.mode)||(a.concurrency||a.rate_per_s)-(b.concurrency||b.rate_per_s))){const star=p.requests-p.errors<100?'*':'',row=el('tr');
+    for(const c of [r.label,p.mode==='closed'?`${p.concurrency} clients`:`${p.rate_per_s}/s`,fmt(p.mean_prompt_tokens),fmt(p.mean_output_tokens),p.requests,p.errors,p.mode==='open'?p.unfinished:'–',fmt(p.ttft_ms.p50),fmt(p.ttft_ms.p99)+star,fmt(p.tpot_ms.p50),fmt(p.tpot_ms.p99)+star,fmt(p.e2e_ms.p99)+star,fmt(p.output_tokens_per_s),fmt(p.goodput_per_s),p.control_ttft_ms?fmt(p.control_ttft_ms):"–"])row.append(el('td',{},c));t.append(row)}
+  d.append(t);out.append(d)}
+$('prompt').addEventListener('change',draw);draw();
+</script></body></html>

@@ -1,0 +1,3 @@
+# - targets: ["host:8000"]
+#   labels: { __scheme__: "http" }
+[]

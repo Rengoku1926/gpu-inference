@@ -6,7 +6,7 @@ A small serverless GPU inference platform: register a model, call an endpoint, g
 
 ## Status
 
-Week 2: an OpenAI-compatible router streams tokens over SSE from any OpenAI-compatible server, on top of the Week 1 control plane, queue, worker pool and reconciler. Tested against Ollama; not yet run against vLLM on a GPU. With `INFERENCE_BACKEND=fake` everything except the router works without a model server.
+Week 3: a load generator, benchmark reports and Prometheus metrics; measured on Ollama only so far ([results](docs/weeks/week-03.md)). Week 2: an OpenAI-compatible router streams tokens over SSE from any OpenAI-compatible server, on top of the Week 1 control plane, queue, worker pool and reconciler. Tested against Ollama; not yet run against vLLM on a GPU. With `INFERENCE_BACKEND=fake` everything except the router works without a model server.
 
 ## Architecture
 
@@ -41,6 +41,8 @@ internal/service      validation and business rules
 internal/repository   SQL only (job.go is the queue)
 internal/worker       Worker interface, runner, job pool, backoff
 internal/reconciler   desired vs actual replicas, lease reaper
+internal/bench        load generator, statistics, HTML report (cmd/bench runs it)
+internal/metrics      Prometheus metrics
 internal/inference    engines for queued jobs (fake, OpenAI-compatible)
 internal/router       picks a replica, retries, reads its token stream
 internal/provisioner  replicas (fake, or static: servers that already exist)
@@ -78,6 +80,7 @@ curl localhost:8080/api/v1/jobs/1
 | Method | Path | |
 |---|---|---|
 | GET | `/healthz` | liveness, never touches dependencies |
+| GET | `/metrics` | Prometheus metrics; keep it off the public internet |
 | GET | `/readyz` | readiness, checks Postgres and Redis |
 | POST | `/api/v1/models` | register a model |
 | GET | `/api/v1/models` | list models |
@@ -100,6 +103,16 @@ make lint
 ```
 
 The integration tests check that 16 concurrent workers claiming 300 jobs never get the same job twice, idempotent submits, retry and failure accounting, ownership fencing, and lease expiry recovery.
+
+## Benchmark
+
+```bash
+make bench ARGS="run -model gemma -concurrency 1,4,8 -rates 0.5,1 -prompts 64,512 -out results/a.json"
+make bench ARGS="report -out results/report.html results/a.json"
+make monitor    # live dashboard on localhost:3001 (downloads Prometheus and Grafana)
+```
+
+Use at least 100 requests per point, or p99 is only the slowest request. Keep a laptop's lid open.
 
 ## Config
 

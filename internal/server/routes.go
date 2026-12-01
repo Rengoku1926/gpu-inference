@@ -15,10 +15,11 @@ import (
 // it doesn't run the router role; health
 // endpoints are always served so every role can be probed.
 type Handlers struct {
-	Health *handler.HealthHandler
-	Model  *handler.ModelHandler
-	Job    *handler.JobHandler
-	Chat   *handler.ChatHandler
+	Health  *handler.HealthHandler
+	Model   *handler.ModelHandler
+	Job     *handler.JobHandler
+	Chat    *handler.ChatHandler
+	Metrics http.Handler
 }
 
 func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.Handler {
@@ -26,6 +27,10 @@ func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.
 
 	mux.HandleFunc("GET /healthz", h.Health.HandleLiveness)
 	mux.HandleFunc("GET /readyz", h.Health.HandleReadiness)
+
+	if h.Metrics != nil {
+		mux.Handle("GET /metrics", h.Metrics)
+	}
 
 	if h.Model != nil {
 		mux.HandleFunc("POST /api/v1/models", h.Model.HandleRegister)

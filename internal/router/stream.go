@@ -56,7 +56,9 @@ type Stream struct {
 	done    bool
 }
 
-func newStream(body io.Reader, idle time.Duration, cancel context.CancelFunc) *Stream {
+// NewStream reads events from body. cancel must unblock a pending read; it is
+// called when the server is silent for longer than idle.
+func NewStream(body io.Reader, idle time.Duration, cancel context.CancelFunc) *Stream {
 	s := &Stream{scanner: bufio.NewScanner(body), idle: idle}
 	s.scanner.Buffer(make([]byte, 0, 16<<10), maxEventLine)
 	s.timer = time.AfterFunc(idle, func() {

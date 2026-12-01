@@ -1,16 +1,16 @@
 COMPOSE := docker compose -f deploy/docker-compose.yml
 TEST_DATABASE_URL ?= postgres://gpu:gpu@localhost:5433/gpu_test?sslmode=disable
 
-.PHONY: up down reset migrate run dev build test test-integration test-db lint fmt docker stack psql redis-cli
+.PHONY: up down reset migrate run dev build test test-integration test-db lint fmt docker stack monitor bench psql redis-cli
 
 up: ## start postgres and redis
 	$(COMPOSE) up -d --wait postgres redis
 
 down: ## stop everything, keep data
-	$(COMPOSE) --profile app down
+	$(COMPOSE) --profile app --profile monitoring down
 
 reset: ## stop everything and delete all data
-	$(COMPOSE) --profile app down -v
+	$(COMPOSE) --profile app --profile monitoring down -v
 
 migrate: ## apply database migrations
 	go run ./cmd/migrate
@@ -47,6 +47,12 @@ docker: ## build the production image
 
 stack: ## run the whole stack in docker (migrate, then server)
 	$(COMPOSE) --profile app up -d --build --wait
+
+monitor: ## prometheus on :9090, grafana on :3001
+	$(COMPOSE) --profile monitoring up -d prometheus grafana
+
+bench: ## load test, e.g. make bench ARGS="run -model gemma -concurrency 1,2,4 -out results/a.json"
+	@go run ./cmd/bench $(ARGS)
 
 psql:
 	psql "postgres://gpu:gpu@localhost:5433/gpu?sslmode=disable"
