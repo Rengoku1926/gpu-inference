@@ -49,7 +49,7 @@ func (h *ModelHandler) HandleGetByName(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ModelHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
-	var req model.UpdateModelInput
+	var req model.Scaling
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, r, err)
 		return

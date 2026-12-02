@@ -19,6 +19,7 @@ type Handlers struct {
 	Model   *handler.ModelHandler
 	Job     *handler.JobHandler
 	Chat    *handler.ChatHandler
+	Node    *handler.NodeHandler
 	Metrics http.Handler
 }
 
@@ -44,6 +45,11 @@ func NewRouter(cfg config.ServerConfig, logger zerolog.Logger, h Handlers) http.
 		mux.HandleFunc("POST /api/v1/models/{name}/jobs", h.Job.HandleSubmit)
 		mux.HandleFunc("GET /api/v1/jobs", h.Job.HandleList)
 		mux.HandleFunc("GET /api/v1/jobs/{id}", h.Job.HandleGet)
+	}
+
+	if h.Node != nil {
+		mux.Handle("POST /api/v1/nodes/heartbeat", middleware.AgentAuth(cfg.AgentToken, http.HandlerFunc(h.Node.HandleHeartbeat)))
+		mux.HandleFunc("GET /api/v1/nodes", h.Node.HandleList)
 	}
 
 	if h.Chat != nil {

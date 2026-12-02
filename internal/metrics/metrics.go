@@ -12,9 +12,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
+
+	"github.com/Rengoku1926/gpu-inference/internal/model"
 )
 
 const scrapeTimeout = 2 * time.Second
+
+var startBuckets = []float64{.5, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600}
 
 // Outcomes of a chat request.
 const (
@@ -37,8 +41,23 @@ type Chat struct {
 	Retries  *prometheus.CounterVec
 }
 
+// Replicas measures cold starts.
+type Replicas struct {
+	Start *prometheus.HistogramVec // created to ready: waiting for a node, then loading
+	Load  *prometheus.HistogramVec // loading only, as the agent measured it
+}
+
+// ReplicaReady implements service.StartObserver. Replicas don't carry their
+// model name, so these are labelled by nothing: per-model start times are in
+// the logs.
+func (r *Replicas) ReplicaReady(rep *model.Replica, loadMs int64) {
+	r.Start.WithLabelValues().Observe(rep.ReadyAt.Sub(rep.CreatedAt).Seconds())
+	r.Load.WithLabelValues().Observe(float64(loadMs) / 1000)
+}
+
 type Metrics struct {
 	Chat     Chat
+	Replicas Replicas
 	registry *prometheus.Registry
 	logger   zerolog.Logger
 }
@@ -69,11 +88,21 @@ func New(pool *pgxpool.Pool, logger zerolog.Logger) *Metrics {
 				Name: "gpu_chat_upstream_retries_total", Help: "Extra attempts needed before a replica answered.",
 			}, []string{"model"}),
 		},
+		Replicas: Replicas{
+			Start: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+				Name: "gpu_replica_start_seconds", Help: "From a replica being added to it serving: the cold start.",
+				Buckets: startBuckets,
+			}, nil),
+			Load: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+				Name: "gpu_replica_load_seconds", Help: "Time the agent took to load the model.",
+				Buckets: startBuckets,
+			}, nil),
+		},
 	}
 	m.registry.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.Chat.Requests, m.Chat.InFlight, m.Chat.TTFT, m.Chat.TPOT, m.Chat.Chunks, m.Chat.Retries,
+		m.Chat.Requests, m.Chat.InFlight, m.Chat.TTFT, m.Chat.TPOT, m.Chat.Chunks, m.Chat.Retries, m.Replicas.Start, m.Replicas.Load,
 	)
 	if pool != nil {
 		m.registry.MustRegister(&stateCollector{pool: pool, logger: m.logger})
@@ -110,6 +139,8 @@ var (
 	jobsDesc     = prometheus.NewDesc("gpu_jobs", "Unfinished jobs by status.", []string{"status"}, nil)
 	waitDesc     = prometheus.NewDesc("gpu_jobs_oldest_wait_seconds", "How long the oldest claimable job has waited.", nil, nil)
 	replicasDesc = prometheus.NewDesc("gpu_replicas", "Active replicas by model and status.", []string{"model", "status"}, nil)
+	nodesDesc    = prometheus.NewDesc("gpu_nodes", "Nodes by status.", []string{"status"}, nil)
+	slotsDesc    = prometheus.NewDesc("gpu_node_slots", "Replica slots on ready nodes, and how many are used.", []string{"state"}, nil)
 	desiredDesc  = prometheus.NewDesc("gpu_replicas_desired", "Replicas each model should have.", []string{"model"}, nil)
 )
 
@@ -118,6 +149,8 @@ func (c *stateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- waitDesc
 	ch <- replicasDesc
 	ch <- desiredDesc
+	ch <- nodesDesc
+	ch <- slotsDesc
 }
 
 func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
@@ -148,9 +181,11 @@ func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
 
 	rows, err := c.pool.Query(ctx, `
 		SELECT m.name, m.desired_replicas,
-		       count(*) FILTER (WHERE r.status IN ('pending', 'starting')),
-		       count(*) FILTER (WHERE r.status = 'ready')
-		FROM models m LEFT JOIN replicas r ON r.model_id = m.id AND r.status IN ('pending', 'starting', 'ready')
+		       count(*) FILTER (WHERE r.status = 'pending'),
+		       count(*) FILTER (WHERE r.status = 'starting'),
+		       count(*) FILTER (WHERE r.status = 'ready'),
+		       count(*) FILTER (WHERE r.status = 'draining')
+		FROM models m LEFT JOIN replicas r ON r.model_id = m.id AND r.status IN ('pending', 'starting', 'ready', 'draining')
 		GROUP BY m.id`)
 	if err != nil {
 		fail(replicasDesc, err)
@@ -159,16 +194,35 @@ func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
 	defer rows.Close()
 	for rows.Next() {
 		var name string
-		var desired, starting, ready float64
-		if err := rows.Scan(&name, &desired, &starting, &ready); err != nil {
+		var desired, pending, starting, ready, draining float64
+		if err := rows.Scan(&name, &desired, &pending, &starting, &ready, &draining); err != nil {
 			fail(replicasDesc, err)
 			return
 		}
 		gauge(desiredDesc, desired, name)
+		gauge(replicasDesc, pending, name, "pending")
 		gauge(replicasDesc, starting, name, "starting")
 		gauge(replicasDesc, ready, name, "ready")
+		gauge(replicasDesc, draining, name, "draining")
 	}
 	if err := rows.Err(); err != nil {
 		fail(replicasDesc, err)
+		return
 	}
+
+	var ready, lost, slots, used float64
+	err = c.pool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE status = 'ready'), count(*) FILTER (WHERE status = 'lost'),
+		       coalesce(sum(slots) FILTER (WHERE status = 'ready'), 0),
+		       (SELECT count(*) FROM replicas r JOIN nodes n ON n.id = r.node_id
+		        WHERE n.status = 'ready' AND r.status IN ('starting', 'ready', 'draining'))
+		FROM nodes`).Scan(&ready, &lost, &slots, &used)
+	if err != nil {
+		fail(nodesDesc, err)
+		return
+	}
+	gauge(nodesDesc, ready, "ready")
+	gauge(nodesDesc, lost, "lost")
+	gauge(slotsDesc, slots, "total")
+	gauge(slotsDesc, used, "used")
 }

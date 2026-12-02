@@ -1,7 +1,7 @@
 COMPOSE := docker compose -f deploy/docker-compose.yml
 TEST_DATABASE_URL ?= postgres://gpu:gpu@localhost:5433/gpu_test?sslmode=disable
 
-.PHONY: up down reset migrate run dev build test test-integration test-db lint fmt docker stack monitor bench psql redis-cli
+.PHONY: up down reset migrate run agent dev build test test-integration test-db lint fmt docker stack monitor bench psql redis-cli
 
 up: ## start postgres and redis
 	$(COMPOSE) up -d --wait postgres redis
@@ -18,12 +18,16 @@ migrate: ## apply database migrations
 run:
 	go run ./cmd/server
 
+agent: ## worker agent for a local model server (reads .env.agent)
+	go run ./cmd/workeragent
+
 dev: ## hot reload with air
 	air
 
 build:
 	go build -o bin/server ./cmd/server
 	go build -o bin/migrate ./cmd/migrate
+	go build -o bin/workeragent ./cmd/workeragent
 
 test: ## unit tests (integration tests skip without a database)
 	go test -race ./...

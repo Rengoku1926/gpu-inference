@@ -35,6 +35,7 @@ func Load(path string) (*Config, error) {
 			IdleTimeout:        getEnvInt("SERVER_IDLE_TIMEOUT", 60),
 			ShutdownTimeout:    getEnvInt("SERVER_SHUTDOWN_TIMEOUT", 15),
 			CORSAllowedOrigins: getEnvList("SERVER_CORS_ALLOWED_ORIGINS", "http://localhost:3000"),
+			AgentToken:         getEnv("AGENT_TOKEN", ""),
 		},
 		Database: DatabaseConfig{
 			Host:            getEnv("DB_HOST", "localhost"),
@@ -64,12 +65,13 @@ func Load(path string) (*Config, error) {
 			BackoffMax:    getEnvDuration("JOB_BACKOFF_MAX", time.Minute),
 		},
 		Reconciler: ReconcilerConfig{
-			Interval:      getEnvDuration("RECONCILE_INTERVAL", 5*time.Second),
-			ActionTimeout: getEnvDuration("RECONCILE_ACTION_TIMEOUT", 2*time.Minute),
+			Interval:     getEnvDuration("RECONCILE_INTERVAL", 2*time.Second),
+			NodeTimeout:  getEnvDuration("NODE_TIMEOUT", 10*time.Second),
+			StartTimeout: getEnvDuration("REPLICA_START_TIMEOUT", 10*time.Minute),
+			DrainGrace:   getEnvDuration("REPLICA_DRAIN_GRACE", 30*time.Second),
 		},
 		Inference: InferenceConfig{
 			Backend:        getEnv("INFERENCE_BACKEND", BackendFake),
-			Endpoints:      getEnvList("INFERENCE_ENDPOINTS", ""),
 			StartTimeout:   getEnvDuration("UPSTREAM_START_TIMEOUT", time.Minute),
 			IdleTimeout:    getEnvDuration("UPSTREAM_IDLE_TIMEOUT", time.Minute),
 			RequestTimeout: getEnvDuration("UPSTREAM_REQUEST_TIMEOUT", 5*time.Minute),
@@ -79,21 +81,17 @@ func Load(path string) (*Config, error) {
 			TokenLatency:       getEnvDuration("FAKE_TOKEN_LATENCY", 10*time.Millisecond),
 			EngineFailureRate:  getEnvFloat("FAKE_ENGINE_FAILURE_RATE", 0),
 			ReplicaStartDelay:  getEnvDuration("FAKE_REPLICA_START_DELAY", 500*time.Millisecond),
+			Nodes:              getEnvInt("FAKE_NODES", 2),
+			NodeSlots:          getEnvInt("FAKE_NODE_SLOTS", 4),
 			ReplicaFailureRate: getEnvFloat("FAKE_REPLICA_FAILURE_RATE", 0),
 		},
 	}
 
-	for i, e := range cfg.Inference.Endpoints {
-		cfg.Inference.Endpoints[i] = strings.TrimRight(e, "/")
+	headers, err := ParseHeaders(getEnv("UPSTREAM_HEADERS", ""))
+	if err != nil {
+		return nil, fmt.Errorf("invalid config: UPSTREAM_HEADERS: %w", err)
 	}
-	cfg.Inference.Headers = map[string]string{}
-	for _, item := range getEnvList("UPSTREAM_HEADERS", "") {
-		name, value, ok := strings.Cut(item, "=")
-		if !ok || name == "" || value == "" {
-			return nil, errors.New("invalid config: UPSTREAM_HEADERS must look like Name=value,Name=value")
-		}
-		cfg.Inference.Headers[name] = value
-	}
+	cfg.Inference.Headers = headers
 
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
@@ -154,8 +152,20 @@ func (c *Config) validate() error {
 		add("DB_MAX_CONNS (%d) must be at least WORKER_CONCURRENCY+2 (%d)", c.Database.MaxConns, w.Concurrency+2)
 	}
 
-	if c.Reconciler.Interval <= 0 || c.Reconciler.ActionTimeout <= 0 {
-		add("RECONCILE_INTERVAL and RECONCILE_ACTION_TIMEOUT must be positive")
+	rc := c.Reconciler
+	if rc.Interval <= 0 || rc.StartTimeout <= 0 || rc.DrainGrace < 0 {
+		add("RECONCILE_INTERVAL and REPLICA_START_TIMEOUT must be positive, REPLICA_DRAIN_GRACE not negative")
+	}
+	if rc.NodeTimeout < 2*rc.Interval {
+		add("NODE_TIMEOUT must be at least twice RECONCILE_INTERVAL")
+	}
+	// Agents send this to register nodes, and the router sends prompts to
+	// whatever nodes register.
+	if c.HasRole(RoleAPI) && c.Inference.Backend == BackendOpenAI && len(c.Server.AgentToken) < 16 {
+		add("AGENT_TOKEN of at least 16 characters is required with INFERENCE_BACKEND=openai")
+	}
+	if c.Inference.Backend == BackendFake && c.HasRole(RoleReconciler) && (c.Fake.Nodes < 0 || c.Fake.NodeSlots < 0) {
+		add("FAKE_NODES and FAKE_NODE_SLOTS must not be negative")
 	}
 
 	in := c.Inference
@@ -165,15 +175,6 @@ func (c *Config) validate() error {
 			add("the router role needs INFERENCE_BACKEND=openai")
 		}
 	case BackendOpenAI:
-		if len(in.Endpoints) == 0 && c.HasRole(RoleReconciler) {
-			add("INFERENCE_ENDPOINTS is required with INFERENCE_BACKEND=openai")
-		}
-		for _, e := range in.Endpoints {
-			u, err := url.Parse(e)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.HasSuffix(u.Path, "/v1") {
-				add("INFERENCE_ENDPOINTS has invalid URL %q (want http(s)://host, without /v1)", e)
-			}
-		}
 		if in.StartTimeout <= 0 || in.IdleTimeout <= 0 || in.RequestTimeout < in.StartTimeout {
 			add("UPSTREAM_* timeouts must be positive, and UPSTREAM_REQUEST_TIMEOUT not below UPSTREAM_START_TIMEOUT")
 		}
@@ -244,6 +245,22 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		}
 	}
 	return fallback
+}
+
+// ParseHeaders reads Name=value,Name=value. Values can't contain commas.
+func ParseHeaders(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for item := range strings.SplitSeq(s, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(item, "=")
+		if !ok || name == "" || value == "" {
+			return nil, errors.New("must look like Name=value,Name=value")
+		}
+		out[name] = value
+	}
+	return out, nil
 }
 
 func getEnvList(key, fallback string) []string {

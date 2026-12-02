@@ -35,6 +35,7 @@ type ServerConfig struct {
 	IdleTimeout        int // seconds
 	ShutdownTimeout    int // seconds
 	CORSAllowedOrigins []string
+	AgentToken         string // agents send it with heartbeats
 }
 
 type DatabaseConfig struct {
@@ -68,10 +69,14 @@ type WorkerConfig struct {
 }
 
 type ReconcilerConfig struct {
-	Interval      time.Duration
-	ActionTimeout time.Duration
+	Interval     time.Duration
+	NodeTimeout  time.Duration
+	StartTimeout time.Duration
+	DrainGrace   time.Duration // draining replicas stay loaded this long for requests in flight
 }
 
+// Backends decide what runs jobs. Replicas run on nodes either way: real
+// ones registered by agents, or with "fake", simulated ones in-process.
 const (
 	BackendFake   = "fake"
 	BackendOpenAI = "openai" // any OpenAI-compatible server: vLLM, Ollama
@@ -79,18 +84,19 @@ const (
 
 type InferenceConfig struct {
 	Backend        string
-	Endpoints      []string          // base URLs without /v1, one per replica
-	Headers        map[string]string // sent to endpoints; may hold secrets, don't log
+	Headers        map[string]string // sent to model servers; may hold secrets, don't log
 	StartTimeout   time.Duration
 	IdleTimeout    time.Duration
 	RequestTimeout time.Duration
 }
 
-// FakeConfig tunes the stand-in engine and provisioner (INFERENCE_BACKEND=fake).
+// FakeConfig tunes the stand-in engine and simulated nodes (INFERENCE_BACKEND=fake).
 type FakeConfig struct {
 	FirstTokenLatency  time.Duration
 	TokenLatency       time.Duration
 	EngineFailureRate  float64
 	ReplicaStartDelay  time.Duration
 	ReplicaFailureRate float64
+	Nodes              int // simulated nodes, run in-process
+	NodeSlots          int
 }

@@ -26,15 +26,23 @@ import (
 )
 
 type store struct {
-	desired   int
+	max       int
 	endpoints []string
+	touched   *atomic.Int64
 }
 
 func (s store) GetByName(_ context.Context, name string) (*model.Model, error) {
 	if name != "m" {
 		return nil, errs.ErrNotFound
 	}
-	return &model.Model{ID: 1, Name: "m", HFRepo: "org/repo", DesiredReplicas: s.desired}, nil
+	return &model.Model{ID: 1, Name: "m", HFRepo: "org/repo", MaxReplicas: s.max}, nil
+}
+
+func (s store) Touch(context.Context, int64, time.Time) error {
+	if s.touched != nil {
+		s.touched.Add(1)
+	}
+	return nil
 }
 
 func (s store) ListByModel(context.Context, int64, bool) ([]*model.Replica, error) {
@@ -50,11 +58,11 @@ func (s store) ListByModel(context.Context, int64, bool) ([]*model.Replica, erro
 }
 
 func newRouter(endpoints ...string) *router.Router {
-	s := store{desired: 1, endpoints: endpoints}
+	s := store{max: 1, endpoints: endpoints}
 	return router.New(router.Config{
 		StartTimeout: time.Second, IdleTimeout: 300 * time.Millisecond, RequestTimeout: 5 * time.Second,
 		Headers: map[string]string{"Modal-Key": "secret"},
-	}, s, s, zerolog.Nop())
+	}, s, s, s, zerolog.Nop())
 }
 
 // serve runs the real server stack, with server timeouts far shorter than
@@ -236,8 +244,8 @@ func TestClientDisconnectStopsGeneration(t *testing.T) {
 		close(stopped)
 	})
 	// Long idle timeout, so only the disconnect can stop it.
-	s := store{desired: 1, endpoints: []string{up}}
-	rt := router.New(router.Config{StartTimeout: time.Second, IdleTimeout: time.Minute, RequestTimeout: time.Minute}, s, s, zerolog.Nop())
+	s := store{max: 1, endpoints: []string{up}}
+	rt := router.New(router.Config{StartTimeout: time.Second, IdleTimeout: time.Minute, RequestTimeout: time.Minute}, s, s, s, zerolog.Nop())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "POST", serve(t, rt)+"/v1/chat/completions", strings.NewReader(streamBody))
@@ -318,13 +326,52 @@ func TestChatErrors(t *testing.T) {
 	}
 }
 
-func TestScaledToZeroFailsFast(t *testing.T) {
+func TestDisabledModelFailsFast(t *testing.T) {
 	s := store{}
-	rt := router.New(router.Config{StartTimeout: time.Minute, IdleTimeout: time.Minute, RequestTimeout: time.Minute}, s, s, zerolog.Nop())
+	rt := router.New(router.Config{StartTimeout: time.Minute, IdleTimeout: time.Minute, RequestTimeout: time.Minute}, s, s, s, zerolog.Nop())
 	start := time.Now()
-	if status, _ := post(t, serve(t, rt), streamBody); status != 503 || time.Since(start) > time.Second {
+	if status, body := post(t, serve(t, rt), streamBody); status != 503 || !strings.Contains(body, "disabled") || time.Since(start) > time.Second {
+		t.Fatalf("status %d after %s: %s", status, time.Since(start), body)
+	}
+}
+
+// A model scaled to zero has no ready replicas: the request records activity
+// (which makes the reconciler start one) and waits for it.
+func TestRequestWakesModelAndWaits(t *testing.T) {
+	up := upstream(t, func(w http.ResponseWriter, r *http.Request) { send(w, "x"); sendDone(w) })
+	var touched atomic.Int64
+	waking := &wakingStore{store: store{max: 1, touched: &touched}, wakeAfter: 300 * time.Millisecond, endpoint: up}
+	rt := router.New(router.Config{StartTimeout: 5 * time.Second, IdleTimeout: time.Second, RequestTimeout: 10 * time.Second},
+		waking, waking, waking, zerolog.Nop())
+	start := time.Now()
+	status, _ := post(t, serve(t, rt), streamBody)
+	if status != 200 || time.Since(start) < 300*time.Millisecond {
 		t.Fatalf("status %d after %s", status, time.Since(start))
 	}
+	time.Sleep(50 * time.Millisecond)
+	if touched.Load() != 1 {
+		t.Fatalf("activity recorded %d times", touched.Load())
+	}
+}
+
+// wakingStore has no replicas until wakeAfter has passed since the first touch.
+type wakingStore struct {
+	store
+	wakeAfter time.Duration
+	endpoint  string
+	woke      atomic.Int64
+}
+
+func (s *wakingStore) Touch(ctx context.Context, id int64, at time.Time) error {
+	s.woke.CompareAndSwap(0, at.UnixNano())
+	return s.store.Touch(ctx, id, at)
+}
+
+func (s *wakingStore) ListByModel(context.Context, int64, bool) ([]*model.Replica, error) {
+	if w := s.woke.Load(); w == 0 || time.Since(time.Unix(0, w)) < s.wakeAfter {
+		return nil, nil
+	}
+	return []*model.Replica{{ID: 1, Status: model.ReplicaStatusReady, Endpoint: &s.endpoint}}, nil
 }
 
 func TestEngineCollectsStream(t *testing.T) {

@@ -43,7 +43,9 @@ func setup(t *testing.T) (*pgxpool.Pool, *repository.JobRepository, *model.Model
 	}
 
 	m, err := repository.NewModelRepository(pool).Create(ctx, model.CreateModelInput{
-		Name: "test-model", Image: "img", HFRepo: "org/repo", DesiredReplicas: 0,
+		Name: "test-model", Image: "img", HFRepo: "org/repo", Scaling: model.Scaling{
+			MinReplicas: ptr(0), MaxReplicas: ptr(0), BufferReplicas: ptr(0), IdleTimeoutSecs: ptr(300),
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -193,3 +195,5 @@ func jobsPool(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 	return pool
 }
+
+func ptr(v int) *int { return &v }

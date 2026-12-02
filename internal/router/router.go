@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +33,11 @@ type ModelStore interface {
 	GetByName(ctx context.Context, name string) (*model.Model, error)
 }
 
+// Activity keeps a model scaled up while it is used.
+type Activity interface {
+	Touch(ctx context.Context, modelID int64, at time.Time) error
+}
+
 type ReplicaStore interface {
 	ListByModel(ctx context.Context, modelID int64, activeOnly bool) ([]*model.Replica, error)
 }
@@ -47,12 +53,14 @@ type Router struct {
 	cfg      Config
 	models   ModelStore
 	replicas ReplicaStore
+	activity Activity
+	touched  sync.Map // model ID -> time.Time of the last recorded use
 	client   *http.Client
 	next     atomic.Uint64
 	logger   zerolog.Logger
 }
 
-func New(cfg Config, models ModelStore, replicas ReplicaStore, logger zerolog.Logger) *Router {
+func New(cfg Config, models ModelStore, replicas ReplicaStore, activity Activity, logger zerolog.Logger) *Router {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport.MaxIdleConns = 512
@@ -63,6 +71,7 @@ func New(cfg Config, models ModelStore, replicas ReplicaStore, logger zerolog.Lo
 		cfg:      cfg,
 		models:   models,
 		replicas: replicas,
+		activity: activity,
 		client: &http.Client{
 			Transport: transport,
 			// Following a redirect would leak the auth headers to another host.
@@ -115,9 +124,12 @@ func (r *Router) Open(ctx context.Context, modelName string, stream bool, buildB
 	if err != nil {
 		return nil, err
 	}
-	if m.DesiredReplicas == 0 {
-		return nil, fmt.Errorf("%w: model %q is scaled to zero", errs.ErrUnavailable, modelName)
+	if m.MaxReplicas == 0 {
+		return nil, fmt.Errorf("%w: model %q is disabled (max_replicas is 0)", errs.ErrUnavailable, modelName)
 	}
+	// Also what wakes a model scaled to zero; the wait for it to start is
+	// the retry loop in send.
+	r.touch(ctx, m.ID)
 	body, err := buildBody(m)
 	if err != nil {
 		return nil, err
@@ -216,6 +228,23 @@ func (r *Router) send(ctx context.Context, m *model.Model, body []byte) (*http.R
 		}
 		wait = min(wait*2, maxRetryWait)
 	}
+}
+
+// touch records use of a model at most once a second, in the background so
+// it adds no latency.
+func (r *Router) touch(ctx context.Context, modelID int64) {
+	now := time.Now()
+	if last, ok := r.touched.Load(modelID); ok && now.Sub(last.(time.Time)) < time.Second {
+		return
+	}
+	r.touched.Store(modelID, now)
+	go func() {
+		touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := r.activity.Touch(touchCtx, modelID, now); err != nil {
+			r.logger.Error().Err(err).Int64("model_id", modelID).Msg("failed to record model activity")
+		}
+	}()
 }
 
 func (r *Router) post(ctx context.Context, endpoint string, body []byte) (*http.Response, error) {

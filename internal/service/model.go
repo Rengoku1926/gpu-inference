@@ -16,8 +16,16 @@ import (
 // Lowercase, digits and dashes, so names are safe in URLs and later as k8s resource names.
 var validModelName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// MaxDesiredReplicas guards against a typo scaling to thousands of GPUs.
-const MaxDesiredReplicas = 64
+// MaxReplicas guards against a typo scaling to thousands of GPUs.
+const MaxReplicas = 64
+
+// Defaults for a new model: scale to zero, one replica when used, back to
+// zero after five idle minutes.
+const (
+	DefaultMaxReplicas = 1
+	DefaultIdleTimeout = 300
+	MaxIdleTimeout     = 7 * 24 * 3600
+)
 
 type ModelService struct {
 	repo     *repository.ModelRepository
@@ -38,6 +46,16 @@ func (s *ModelService) RegisterModel(ctx context.Context, in model.CreateModelIn
 	in.Image = strings.TrimSpace(in.Image)
 	in.HFRepo = strings.TrimSpace(in.HFRepo)
 
+	setDefault := func(p **int, v int) {
+		if *p == nil {
+			*p = &v
+		}
+	}
+	setDefault(&in.MinReplicas, 0)
+	setDefault(&in.MaxReplicas, max(DefaultMaxReplicas, *in.MinReplicas))
+	setDefault(&in.BufferReplicas, 0)
+	setDefault(&in.IdleTimeoutSecs, DefaultIdleTimeout)
+
 	switch {
 	case !validModelName.MatchString(in.Name):
 		return nil, fmt.Errorf("%w: name must be 1-63 chars of lowercase letters, digits and dashes", errs.ErrValidation)
@@ -45,8 +63,12 @@ func (s *ModelService) RegisterModel(ctx context.Context, in model.CreateModelIn
 		return nil, fmt.Errorf("%w: image is required", errs.ErrValidation)
 	case in.HFRepo == "":
 		return nil, fmt.Errorf("%w: hf_repo is required", errs.ErrValidation)
-	case in.DesiredReplicas < 0 || in.DesiredReplicas > MaxDesiredReplicas:
-		return nil, fmt.Errorf("%w: desired_replicas must be between 0 and %d", errs.ErrValidation, MaxDesiredReplicas)
+	}
+	if err := validateScaling(in.Scaling); err != nil {
+		return nil, err
+	}
+	if *in.MinReplicas > *in.MaxReplicas {
+		return nil, fmt.Errorf("%w: min_replicas must not exceed max_replicas", errs.ErrValidation)
 	}
 
 	m, err := s.repo.Create(ctx, in)
@@ -57,7 +79,8 @@ func (s *ModelService) RegisterModel(ctx context.Context, in model.CreateModelIn
 	s.logger.Info().
 		Int64("model_id", m.ID).
 		Str("name", m.Name).
-		Int("desired_replicas", m.DesiredReplicas).
+		Int("min_replicas", m.MinReplicas).
+		Int("max_replicas", m.MaxReplicas).
 		Msg("model registered")
 	return m, nil
 }
@@ -70,22 +93,33 @@ func (s *ModelService) ListModels(ctx context.Context) ([]*model.Model, error) {
 	return s.repo.List(ctx)
 }
 
-// UpdateModel changes desired state only; the reconciler does the scaling.
-func (s *ModelService) UpdateModel(ctx context.Context, name string, in model.UpdateModelInput) (*model.Model, error) {
-	if in.DesiredReplicas == nil {
-		return nil, fmt.Errorf("%w: desired_replicas is required", errs.ErrValidation)
+// UpdateModel changes the scaling bounds; the reconciler does the scaling.
+func (s *ModelService) UpdateModel(ctx context.Context, name string, in model.Scaling) (*model.Model, error) {
+	if in == (model.Scaling{}) {
+		return nil, fmt.Errorf("%w: nothing to update", errs.ErrValidation)
 	}
-	desired := *in.DesiredReplicas
-	if desired < 0 || desired > MaxDesiredReplicas {
-		return nil, fmt.Errorf("%w: desired_replicas must be between 0 and %d", errs.ErrValidation, MaxDesiredReplicas)
+	if err := validateScaling(in); err != nil {
+		return nil, err
 	}
-
-	m, err := s.repo.UpdateDesiredReplicas(ctx, name, desired)
+	m, err := s.repo.UpdateScaling(ctx, name, in)
 	if err != nil {
 		return nil, err
 	}
-	s.logger.Info().Str("name", m.Name).Int("desired_replicas", desired).Msg("desired replicas updated")
+	s.logger.Info().Str("name", m.Name).Int("min_replicas", m.MinReplicas).Int("max_replicas", m.MaxReplicas).
+		Int("buffer_replicas", m.BufferReplicas).Int("idle_timeout_seconds", m.IdleTimeoutSecs).Msg("scaling updated")
 	return m, nil
+}
+
+func validateScaling(in model.Scaling) error {
+	for name, v := range map[string]*int{"min_replicas": in.MinReplicas, "max_replicas": in.MaxReplicas, "buffer_replicas": in.BufferReplicas} {
+		if v != nil && (*v < 0 || *v > MaxReplicas) {
+			return fmt.Errorf("%w: %s must be between 0 and %d", errs.ErrValidation, name, MaxReplicas)
+		}
+	}
+	if v := in.IdleTimeoutSecs; v != nil && (*v < 1 || *v > MaxIdleTimeout) {
+		return fmt.Errorf("%w: idle_timeout_seconds must be between 1 and %d", errs.ErrValidation, MaxIdleTimeout)
+	}
+	return nil
 }
 
 func (s *ModelService) ListReplicas(ctx context.Context, name string) ([]*model.Replica, error) {

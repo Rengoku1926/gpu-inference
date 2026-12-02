@@ -5,18 +5,19 @@ package app
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/Rengoku1926/gpu-inference/internal/agent"
 	"github.com/Rengoku1926/gpu-inference/internal/config"
 	"github.com/Rengoku1926/gpu-inference/internal/database"
 	"github.com/Rengoku1926/gpu-inference/internal/handler"
 	"github.com/Rengoku1926/gpu-inference/internal/inference"
 	"github.com/Rengoku1926/gpu-inference/internal/metrics"
-	"github.com/Rengoku1926/gpu-inference/internal/provisioner"
 	"github.com/Rengoku1926/gpu-inference/internal/reconciler"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
 	"github.com/Rengoku1926/gpu-inference/internal/router"
@@ -52,19 +53,21 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	modelRepo := repository.NewModelRepository(pool)
 	replicaRepo := repository.NewReplicaRepository(pool)
 	jobRepo := repository.NewJobRepository(pool)
+	nodeRepo := repository.NewNodeRepository(pool)
 
 	metric := metrics.New(pool, logger)
 	handlers := server.Handlers{Health: handler.NewHealthHandler(pool, redisClient), Metrics: metric.Handler()}
 	var workers []worker.Worker
 
+	nodeService := service.NewNodeService(nodeRepo, replicaRepo, cfg.Reconciler.DrainGrace, &metric.Replicas, logger)
+	if cfg.HasRole(config.RoleAPI) {
+		handlers.Node = handler.NewNodeHandler(nodeService)
+	}
+
 	var engine worker.Engine = inference.NewFakeEngine(inference.FakeConfig{
 		FirstTokenLatency: cfg.Fake.FirstTokenLatency,
 		TokenLatency:      cfg.Fake.TokenLatency,
 		FailureRate:       cfg.Fake.EngineFailureRate,
-	})
-	var prov reconciler.Provisioner = provisioner.NewFake(provisioner.FakeConfig{
-		StartDelay:  cfg.Fake.ReplicaStartDelay,
-		FailureRate: cfg.Fake.ReplicaFailureRate,
 	})
 	if cfg.Inference.Backend == config.BackendOpenAI {
 		rt := router.New(router.Config{
@@ -72,12 +75,8 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 			IdleTimeout:    cfg.Inference.IdleTimeout,
 			RequestTimeout: cfg.Inference.RequestTimeout,
 			Headers:        cfg.Inference.Headers,
-		}, modelRepo, replicaRepo, logger)
+		}, modelRepo, replicaRepo, modelRepo, logger)
 		engine = inference.NewOpenAIEngine(rt)
-		prov = provisioner.NewStatic(provisioner.StaticConfig{
-			Endpoints: cfg.Inference.Endpoints,
-			Headers:   cfg.Inference.Headers,
-		}, replicaRepo)
 		if cfg.HasRole(config.RoleRouter) {
 			handlers.Chat = handler.NewChatHandler(rt, &metric.Chat)
 		}
@@ -104,11 +103,28 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 	}
 
 	if cfg.HasRole(config.RoleReconciler) {
-		workers = append(workers, reconciler.New(reconciler.Config{
-			Interval:      cfg.Reconciler.Interval,
-			ActionTimeout: cfg.Reconciler.ActionTimeout,
-		}, pool, modelRepo, replicaRepo, prov, logger),
+		workers = append(workers,
+			reconciler.New(reconciler.Config{
+				Interval:     cfg.Reconciler.Interval,
+				NodeTimeout:  cfg.Reconciler.NodeTimeout,
+				StartTimeout: cfg.Reconciler.StartTimeout,
+			}, pool, modelRepo, replicaRepo, nodeRepo, logger),
 			reconciler.NewReaper(cfg.Reconciler.Interval, cfg.Worker.LeaseDuration, jobRepo, logger))
+
+		// With no model server, simulated nodes run in-process so scaling
+		// and placement still work end to end.
+		if cfg.Inference.Backend == config.BackendFake {
+			for i := range cfg.Fake.Nodes {
+				workers = append(workers, agent.New(agent.Config{
+					Name:           fmt.Sprintf("fake-%d", i+1),
+					Endpoint:       fmt.Sprintf("fake://node-%d", i+1),
+					Slots:          cfg.Fake.NodeSlots,
+					Interval:       cfg.Reconciler.Interval,
+					LoadTimeout:    cfg.Reconciler.StartTimeout,
+					HealthFailures: 3,
+				}, &agent.Fake{LoadDelay: cfg.Fake.ReplicaStartDelay, FailureRate: cfg.Fake.ReplicaFailureRate}, nodeService, logger))
+			}
+		}
 	}
 
 	logger.Info().Strs("roles", cfg.Primary.Roles).Msg("application built")

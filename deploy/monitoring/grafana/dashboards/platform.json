@@ -527,6 +527,107 @@
      "legendFormat": "decode"
     }
    ]
+  },
+  {
+   "id": 12,
+   "type": "timeseries",
+   "title": "Nodes",
+   "description": "Registered worker nodes by status, and model slots in total and in use.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 48
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   },
+   "targets": [
+    {
+     "expr": "max by (status) (gpu_nodes)",
+     "legendFormat": "{{status}}",
+     "refId": "A"
+    },
+    {
+     "expr": "max by (state) (gpu_node_slots)",
+     "legendFormat": "slots {{state}}",
+     "refId": "B"
+    }
+   ]
+  },
+  {
+   "id": 13,
+   "type": "timeseries",
+   "title": "Replica start time",
+   "description": "Cold start: from the replica being created to ready (start), and the part spent loading the model on the node (load).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 48
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "never"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   },
+   "targets": [
+    {
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(gpu_replica_start_seconds_bucket[$__rate_interval])))",
+     "legendFormat": "start p50",
+     "refId": "A"
+    },
+    {
+     "expr": "histogram_quantile(0.9, sum by (le) (rate(gpu_replica_start_seconds_bucket[$__rate_interval])))",
+     "legendFormat": "start p90",
+     "refId": "B"
+    },
+    {
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(gpu_replica_load_seconds_bucket[$__rate_interval])))",
+     "legendFormat": "model load p50",
+     "refId": "C"
+    }
+   ]
   }
  ]
 }

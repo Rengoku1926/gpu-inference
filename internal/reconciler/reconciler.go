@@ -1,8 +1,10 @@
-// Package reconciler drives actual state towards desired state: it compares
-// each model's desired_replicas with its live replicas and starts or stops
-// the difference. The Reaper takes back jobs whose worker died. It is level
-// triggered (every tick looks at the whole picture), so a missed tick or a
-// restart costs nothing.
+// Package reconciler drives actual state towards desired state. Each tick it
+// marks silent nodes lost, fails replicas that never started, works out how
+// many replicas each model should have, adds or drains the difference, and
+// places waiting replicas on nodes. Agents do the starting and stopping. It
+// is level triggered (every tick looks at the whole picture), so a missed
+// tick or a restart costs nothing. The Reaper takes back jobs whose worker
+// died.
 package reconciler
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/Rengoku1926/gpu-inference/internal/model"
+	"github.com/Rengoku1926/gpu-inference/internal/placement"
 	"github.com/Rengoku1926/gpu-inference/internal/repository"
 	"github.com/Rengoku1926/gpu-inference/internal/worker"
 )
@@ -21,49 +24,46 @@ import (
 // Arbitrary constant; only one reconciler across all instances holds it.
 const leaderLockID = 727275
 
-type Provisioner interface {
-	Start(ctx context.Context, m *model.Model, r *model.Replica) (endpoint string, err error)
-	Stop(ctx context.Context, m *model.Model, r *model.Replica) error
-	// Owns reports whether this provisioner manages the endpoint.
-	Owns(endpoint string) bool
-}
-
-type Config struct {
-	Interval      time.Duration
-	ActionTimeout time.Duration // per Start/Stop call
-}
-
-type Reconciler struct {
-	cfg         Config
-	pool        *pgxpool.Pool
-	models      *repository.ModelRepository
-	replicas    *repository.ReplicaRepository
-	provisioner Provisioner
-	logger      zerolog.Logger
-	retries     map[int64]startRetry // by model ID; only touched by Run
-}
-
-// startRetry spaces out attempts for a model whose replicas fail to start.
-type startRetry struct {
-	failures int
-	after    time.Time
-}
-
 const (
 	startBackoffBase = 5 * time.Second
 	startBackoffMax  = 5 * time.Minute
+	failureWindow    = 30 * time.Minute
+	unplacedLogEvery = time.Minute
 )
 
+type Config struct {
+	Interval     time.Duration
+	NodeTimeout  time.Duration // a node silent for this long is lost
+	StartTimeout time.Duration // a placed replica must be ready within this
+}
+
+type Reconciler struct {
+	cfg      Config
+	pool     *pgxpool.Pool
+	models   *repository.ModelRepository
+	replicas *repository.ReplicaRepository
+	nodes    *repository.NodeRepository
+	logger   zerolog.Logger
+	now      func() time.Time
+	unplaced map[int64]time.Time // when each model's waiting replicas were last logged
+
+	// When this instance became leader. Silence from before then may be
+	// our own fault (the control plane was down, so agents couldn't
+	// heartbeat), so nodes aren't judged lost until NodeTimeout after it.
+	leaderSince time.Time
+}
+
 func New(cfg Config, pool *pgxpool.Pool, models *repository.ModelRepository, replicas *repository.ReplicaRepository,
-	provisioner Provisioner, logger zerolog.Logger) *Reconciler {
+	nodes *repository.NodeRepository, logger zerolog.Logger) *Reconciler {
 	return &Reconciler{
-		cfg:         cfg,
-		pool:        pool,
-		models:      models,
-		replicas:    replicas,
-		provisioner: provisioner,
-		retries:     map[int64]startRetry{},
-		logger:      logger.With().Str("component", "reconciler").Logger(),
+		cfg:      cfg,
+		pool:     pool,
+		models:   models,
+		replicas: replicas,
+		nodes:    nodes,
+		logger:   logger.With().Str("component", "reconciler").Logger(),
+		now:      time.Now,
+		unplaced: map[int64]time.Time{},
 	}
 }
 
@@ -78,7 +78,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
-		if err := r.tick(ctx); err != nil && ctx.Err() == nil {
+		if err := r.Tick(ctx); err != nil && ctx.Err() == nil {
 			r.logger.Error().Err(err).Msg("reconcile tick failed")
 		}
 		select {
@@ -89,7 +89,8 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 }
 
-func (r *Reconciler) tick(ctx context.Context) error {
+// Tick runs one reconcile pass if this instance is the leader.
+func (r *Reconciler) Tick(ctx context.Context) error {
 	conn, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection: %w", err)
@@ -101,8 +102,13 @@ func (r *Reconciler) tick(ctx context.Context) error {
 		return fmt.Errorf("try leader lock: %w", err)
 	}
 	if !leader {
+		r.leaderSince = time.Time{}
 		r.logger.Debug().Msg("another instance is reconciling, skipping tick")
 		return nil
+	}
+	if r.leaderSince.IsZero() {
+		r.leaderSince = r.now()
+		r.logger.Info().Dur("node_timeout", r.cfg.NodeTimeout).Msg("became leader; giving nodes one timeout to check in")
 	}
 	defer func() {
 		unlockCtx := context.WithoutCancel(ctx)
@@ -114,137 +120,159 @@ func (r *Reconciler) tick(ctx context.Context) error {
 		}
 	}()
 
+	if err := r.checkHealth(ctx); err != nil {
+		return err
+	}
 	models, err := r.models.List(ctx)
 	if err != nil {
 		return err
 	}
+	withJobs, err := r.models.ActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	byID := map[int64]*model.Model{}
 	for _, m := range models {
-		if err := r.reconcileModel(ctx, m); err != nil {
-			r.logger.Error().Err(err).Str("model", m.Name).Msg("failed to reconcile model")
+		byID[m.ID] = m
+		if err := r.scale(ctx, m, withJobs[m.ID]); err != nil {
+			r.logger.Error().Err(err).Str("model", m.Name).Msg("failed to scale model")
 		}
+	}
+	return r.place(ctx, byID)
+}
+
+// checkHealth fails replicas that can't be serving: those on lost nodes and
+// those that never became ready.
+func (r *Reconciler) checkHealth(ctx context.Context) error {
+	var lost []*model.Node
+	if r.now().Sub(r.leaderSince) >= r.cfg.NodeTimeout {
+		var err error
+		if lost, err = r.nodes.MarkLost(ctx, r.cfg.NodeTimeout); err != nil {
+			return err
+		}
+	}
+	for _, n := range lost {
+		failed, err := r.replicas.FailOnNode(ctx, n.ID, nil, "node lost: no heartbeat")
+		if err != nil {
+			return err
+		}
+		r.logger.Warn().Str("node", n.Name).Time("last_heartbeat", n.LastHeartbeatAt).Int64("replicas_failed", failed).Msg("node lost")
+	}
+	stuck, err := r.replicas.FailStuck(ctx, r.cfg.StartTimeout)
+	if err != nil {
+		return err
+	}
+	if stuck > 0 {
+		r.logger.Warn().Int64("replicas", stuck).Dur("start_timeout", r.cfg.StartTimeout).Msg("failed replicas that did not start")
 	}
 	return nil
 }
 
-func (r *Reconciler) reconcileModel(ctx context.Context, m *model.Model) error {
+func (r *Reconciler) scale(ctx context.Context, m *model.Model, hasJobs bool) error {
+	desired := placement.Desired(m, hasJobs, r.now())
+	if desired != m.DesiredReplicas {
+		if err := r.models.SetDesired(ctx, m.ID, desired); err != nil {
+			return err
+		}
+		r.logger.Info().Str("model", m.Name).Int("from", m.DesiredReplicas).Int("to", desired).Bool("has_jobs", hasJobs).Msg("desired replicas changed")
+	}
+
 	active, err := r.replicas.ListByModel(ctx, m.ID, true)
 	if err != nil {
 		return err
 	}
-
-	if active, err = r.dropLost(ctx, m, active); err != nil {
-		return err
-	}
-
-	diff := m.DesiredReplicas - len(active)
-	log := r.logger.With().Str("model", m.Name).Int("desired", m.DesiredReplicas).Int("actual", len(active)).Logger()
+	diff := desired - len(active)
+	log := r.logger.With().Str("model", m.Name).Int("desired", desired).Int("actual", len(active)).Logger()
 
 	switch {
-	case diff > 0 && time.Now().Before(r.retries[m.ID].after):
-		log.Debug().Msg("waiting before retrying replica start")
 	case diff > 0:
-		log.Info().Int("starting", diff).Msg("scaling up")
+		// Replicas that keep failing to start are retried less and less often.
+		failures, last, err := r.replicas.RecentFailures(ctx, m.ID, failureWindow)
+		if err != nil {
+			return err
+		}
+		if failures > 0 {
+			if wait := worker.Backoff(failures, startBackoffBase, startBackoffMax); r.now().Before(last.Add(wait)) {
+				log.Debug().Int("recent_failures", failures).Time("retry_after", last.Add(wait)).Msg("backing off replica starts")
+				return nil
+			}
+		}
 		for range diff {
-			started, err := r.startReplica(ctx, m, log)
+			rep, err := r.replicas.Create(ctx, m.ID)
 			if err != nil {
 				return err
 			}
-			if !started {
-				failures := r.retries[m.ID].failures + 1
-				delay := worker.Backoff(failures, startBackoffBase, startBackoffMax)
-				r.retries[m.ID] = startRetry{failures: failures, after: time.Now().Add(delay)}
-				log.Warn().Int("failures", failures).Dur("retry_in", delay).Msg("backing off replica starts")
-				break
-			}
-			delete(r.retries, m.ID)
+			log.Info().Int64("replica_id", rep.ID).Msg("replica added")
 		}
 	case diff < 0:
-		log.Info().Int("stopping", -diff).Msg("scaling down")
 		for _, rep := range pickForScaleDown(active, -diff) {
-			if err := r.stopReplica(ctx, m, rep, log); err != nil {
+			to := model.ReplicaStatusDraining
+			if rep.Status == model.ReplicaStatusPending {
+				to = model.ReplicaStatusStopped // never ran anywhere
+			}
+			if _, err := r.replicas.Transition(ctx, rep.ID, []model.ReplicaStatus{rep.Status}, to, nil); err != nil {
 				return err
 			}
+			log.Info().Int64("replica_id", rep.ID).Str("status", string(to)).Msg("replica removed")
 		}
 	}
 	return nil
 }
 
-// dropLost marks replicas that can't be serving as failed, so they get
-// replaced: ones a crashed reconciler never finished starting (starts happen
-// under the leader lock, so none can be in progress now), and ones left by a
-// different backend.
-func (r *Reconciler) dropLost(ctx context.Context, m *model.Model, active []*model.Replica) ([]*model.Replica, error) {
-	var kept []*model.Replica
-	for _, rep := range active {
-		reason := ""
-		switch {
-		case rep.Status != model.ReplicaStatusReady:
-			reason = "start was interrupted"
-		case rep.Endpoint == nil || !r.provisioner.Owns(*rep.Endpoint):
-			reason = "endpoint is not managed by the current backend"
+// place gives waiting replicas a node.
+func (r *Reconciler) place(ctx context.Context, models map[int64]*model.Model) error {
+	pending, err := r.replicas.ListPending(ctx)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	all, err := r.nodes.List(ctx)
+	if err != nil {
+		return err
+	}
+	placed, err := r.replicas.ListPlaced(ctx)
+	if err != nil {
+		return err
+	}
+
+	nodes := map[int64]*placement.Node{}
+	var candidates []*placement.Node
+	for _, n := range all {
+		if n.Status == model.NodeStatusReady {
+			pn := &placement.Node{ID: n.ID, Name: n.Name, Slots: n.Slots, Models: n.Models}
+			nodes[n.ID] = pn
+			candidates = append(candidates, pn)
 		}
-		if reason == "" {
-			kept = append(kept, rep)
+	}
+	for _, rep := range placed {
+		if n := nodes[*rep.NodeID]; n != nil {
+			n.Take(rep.ModelID)
+		}
+	}
+
+	for _, rep := range pending {
+		m := models[rep.ModelID]
+		if m == nil {
 			continue
 		}
-		if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusFailed, nil, &reason); err != nil {
-			return nil, err
+		n, ok := placement.Pick(candidates, m)
+		if !ok {
+			if r.now().Sub(r.unplaced[m.ID]) > unplacedLogEvery {
+				r.unplaced[m.ID] = r.now()
+				r.logger.Warn().Str("model", m.Name).Int64("replica_id", rep.ID).Int("ready_nodes", len(candidates)).
+					Msg("no node can take the replica: none serves the model with a free slot")
+			}
+			continue
 		}
-		r.logger.Warn().Str("model", m.Name).Int64("replica_id", rep.ID).Str("reason", reason).Msg("dropped lost replica")
+		ok, err := r.replicas.Assign(ctx, rep.ID, n.ID)
+		if err != nil {
+			return err
+		}
+		if ok {
+			n.Take(m.ID)
+			delete(r.unplaced, m.ID)
+			r.logger.Info().Str("model", m.Name).Int64("replica_id", rep.ID).Str("node", n.Name).Msg("replica placed")
+		}
 	}
-	return kept, nil
-}
-
-func (r *Reconciler) startReplica(ctx context.Context, m *model.Model, log zerolog.Logger) (started bool, err error) {
-	rep, err := r.replicas.Create(ctx, m.ID)
-	if err != nil {
-		return false, err
-	}
-	log = log.With().Int64("replica_id", rep.ID).Logger()
-
-	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusStarting, nil, nil); err != nil {
-		return false, err
-	}
-
-	actionCtx, cancel := context.WithTimeout(ctx, r.cfg.ActionTimeout)
-	defer cancel()
-	start := time.Now()
-	endpoint, startErr := r.provisioner.Start(actionCtx, m, rep)
-
-	if startErr != nil {
-		msg := startErr.Error()
-		log.Error().Err(startErr).Msg("replica failed to start")
-		// Failed replicas don't count as active, so a later tick replaces it.
-		return false, r.replicas.UpdateStatus(context.WithoutCancel(ctx), rep.ID, model.ReplicaStatusFailed, nil, &msg)
-	}
-
-	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusReady, &endpoint, nil); err != nil {
-		return false, err
-	}
-	log.Info().Str("endpoint", endpoint).Dur("startup", time.Since(start)).Msg("replica ready")
-	return true, nil
-}
-
-func (r *Reconciler) stopReplica(ctx context.Context, m *model.Model, rep *model.Replica, log zerolog.Logger) error {
-	log = log.With().Int64("replica_id", rep.ID).Logger()
-
-	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusDraining, nil, nil); err != nil {
-		return err
-	}
-
-	actionCtx, cancel := context.WithTimeout(ctx, r.cfg.ActionTimeout)
-	defer cancel()
-	if err := r.provisioner.Stop(actionCtx, m, rep); err != nil {
-		// Leave it draining; it no longer counts as active, and stopping
-		// is retried by hand or by a later cleanup pass.
-		log.Error().Err(err).Msg("replica failed to stop")
-		return nil
-	}
-
-	if err := r.replicas.UpdateStatus(ctx, rep.ID, model.ReplicaStatusStopped, nil, nil); err != nil {
-		return err
-	}
-	log.Info().Msg("replica stopped")
 	return nil
 }
 
