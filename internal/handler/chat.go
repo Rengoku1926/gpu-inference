@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -163,6 +164,8 @@ func outcomeOf(r *http.Request, err error) string {
 		return metrics.OutcomeClientGone
 	case errors.Is(err, errs.ErrValidation), errors.Is(err, errs.ErrNotFound):
 		return metrics.OutcomeRejected
+	case errors.Is(err, errs.ErrOverloaded):
+		return metrics.OutcomeShed
 	case errors.Is(err, errs.ErrUnavailable):
 		return metrics.OutcomeNoReplica
 	case errors.As(err, &upstream) && (upstream.Status == http.StatusBadRequest || upstream.Status == http.StatusUnprocessableEntity):
@@ -189,12 +192,18 @@ func chatErrorBody(message, kind string, r *http.Request) chatError {
 func writeChatError(w http.ResponseWriter, r *http.Request, err error) {
 	log := zerolog.Ctx(r.Context())
 	var upstream *router.UpstreamError
+	var shed *router.ShedError
 
 	switch {
 	case errors.Is(err, errs.ErrValidation):
 		writeJSON(w, http.StatusBadRequest, chatErrorBody(err.Error(), "invalid_request_error", r))
 	case errors.Is(err, errs.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, chatErrorBody(err.Error(), "invalid_request_error", r))
+	case errors.As(err, &shed):
+		// 503, not 429: the service is full, the client did nothing wrong.
+		// 429 is kept for per-client limits.
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(shed.RetryAfter.Seconds()))))
+		writeJSON(w, http.StatusServiceUnavailable, chatErrorBody(err.Error(), "overloaded_error", r))
 	case errors.Is(err, errs.ErrUnavailable):
 		w.Header().Set("Retry-After", "5")
 		writeJSON(w, http.StatusServiceUnavailable, chatErrorBody(err.Error(), "unavailable_error", r))

@@ -185,14 +185,15 @@ func (r *JobRepository) Fail(ctx context.Context, id int64, workerID, errMsg str
 	return status, nil
 }
 
-// Release hands a job back without counting the attempt, for when the worker
-// is shutting down rather than the job failing.
-func (r *JobRepository) Release(ctx context.Context, id int64, workerID string) error {
+// Release hands a job back without counting the attempt, for when the job
+// isn't at fault: the worker is shutting down, or the model was overloaded.
+// It can be claimed again after the delay.
+func (r *JobRepository) Release(ctx context.Context, id int64, workerID string, after time.Duration) error {
 	tag, err := r.pool.Exec(ctx,
 		`UPDATE jobs
-		 SET status = 'queued', attempts = GREATEST(attempts - 1, 0), run_after = now(),
+		 SET status = 'queued', attempts = GREATEST(attempts - 1, 0), run_after = now() + make_interval(secs => $3),
 		     locked_by = NULL, locked_at = NULL, started_at = NULL, updated_at = now()
-		 WHERE id = $1 AND locked_by = $2 AND status = 'running'`, id, workerID)
+		 WHERE id = $1 AND locked_by = $2 AND status = 'running'`, id, workerID, after.Seconds())
 	if err != nil {
 		return fmt.Errorf("release job %d: %w", id, err)
 	}

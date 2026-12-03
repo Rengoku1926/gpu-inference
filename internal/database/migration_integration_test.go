@@ -61,8 +61,8 @@ func TestScalingBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := map[string][4]int{"two": {2, 2, 0, 300}, "off": {0, 1, 0, 300}}
-	rows, err := conn.Query(ctx, `SELECT name, min_replicas, max_replicas, buffer_replicas, idle_timeout_seconds FROM models`)
+	want := map[string][5]int{"two": {2, 2, 0, 300, 8}, "off": {0, 1, 0, 300, 8}}
+	rows, err := conn.Query(ctx, `SELECT name, min_replicas, max_replicas, buffer_replicas, idle_timeout_seconds, max_concurrency FROM models`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +70,12 @@ func TestScalingBackfill(t *testing.T) {
 	seen := 0
 	for rows.Next() {
 		var name string
-		var got [4]int
-		if err := rows.Scan(&name, &got[0], &got[1], &got[2], &got[3]); err != nil {
+		var got [5]int
+		if err := rows.Scan(&name, &got[0], &got[1], &got[2], &got[3], &got[4]); err != nil {
 			t.Fatal(err)
 		}
 		if got != want[name] {
-			t.Errorf("%s: min/max/buffer/idle = %v, want %v", name, got, want[name])
+			t.Errorf("%s: min/max/buffer/idle/concurrency = %v, want %v", name, got, want[name])
 		}
 		seen++
 	}

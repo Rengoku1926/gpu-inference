@@ -75,6 +75,12 @@ func Load(path string) (*Config, error) {
 			StartTimeout:   getEnvDuration("UPSTREAM_START_TIMEOUT", time.Minute),
 			IdleTimeout:    getEnvDuration("UPSTREAM_IDLE_TIMEOUT", time.Minute),
 			RequestTimeout: getEnvDuration("UPSTREAM_REQUEST_TIMEOUT", 5*time.Minute),
+
+			Policy:          getEnv("ROUTER_POLICY", PolicyLeastOutstanding),
+			MaxQueue:        getEnvInt("ROUTER_MAX_QUEUE", 100),
+			QueueTimeout:    getEnvDuration("ROUTER_QUEUE_TIMEOUT", 5*time.Second),
+			BreakerFailures: getEnvInt("ROUTER_BREAKER_FAILURES", 3),
+			BreakerCooldown: getEnvDuration("ROUTER_BREAKER_COOLDOWN", 5*time.Second),
 		},
 		Fake: FakeConfig{
 			FirstTokenLatency:  getEnvDuration("FAKE_FIRST_TOKEN_LATENCY", 50*time.Millisecond),
@@ -177,6 +183,15 @@ func (c *Config) validate() error {
 	case BackendOpenAI:
 		if in.StartTimeout <= 0 || in.IdleTimeout <= 0 || in.RequestTimeout < in.StartTimeout {
 			add("UPSTREAM_* timeouts must be positive, and UPSTREAM_REQUEST_TIMEOUT not below UPSTREAM_START_TIMEOUT")
+		}
+		if in.Policy != PolicyLeastOutstanding && in.Policy != PolicyRoundRobin {
+			add("ROUTER_POLICY must be least_outstanding or round_robin")
+		}
+		if in.MaxQueue < 1 || in.QueueTimeout <= 0 || in.BreakerFailures < 1 || in.BreakerCooldown <= 0 {
+			add("ROUTER_MAX_QUEUE, ROUTER_QUEUE_TIMEOUT, ROUTER_BREAKER_FAILURES and ROUTER_BREAKER_COOLDOWN must be positive")
+		}
+		if in.QueueTimeout >= in.StartTimeout {
+			add("ROUTER_QUEUE_TIMEOUT must be below UPSTREAM_START_TIMEOUT, or requests time out before they are shed")
 		}
 	default:
 		add("INFERENCE_BACKEND must be fake or openai")

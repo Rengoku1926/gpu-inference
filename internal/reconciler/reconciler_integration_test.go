@@ -94,7 +94,7 @@ func ptr(v int) *int { return &v }
 func (e *env) model(repo string, min, max, buffer, idleSecs int) *model.Model {
 	e.t.Helper()
 	m, err := e.models.Create(e.ctx, model.CreateModelInput{Name: strings.ReplaceAll(repo, "/", "-"), Image: "img", HFRepo: repo,
-		Scaling: model.Scaling{MinReplicas: ptr(min), MaxReplicas: ptr(max), BufferReplicas: ptr(buffer), IdleTimeoutSecs: ptr(idleSecs)}})
+		Scaling: model.Scaling{MinReplicas: ptr(min), MaxReplicas: ptr(max), BufferReplicas: ptr(buffer), IdleTimeoutSecs: ptr(idleSecs), MaxConcurrency: ptr(8)}})
 	if err != nil {
 		e.t.Fatal(err)
 	}

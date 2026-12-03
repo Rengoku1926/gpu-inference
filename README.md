@@ -6,7 +6,7 @@ A small serverless GPU inference platform: register a model, call an endpoint, g
 
 ## Status
 
-Week 4: worker agents run next to model servers and heartbeat to the control plane, which places replicas across nodes, scales models to zero when idle and keeps a warm buffer when busy, and replaces replicas when a node or model server dies; tested on two Ollama servers on one laptop ([results](docs/weeks/week-04.md)). Week 3: a load generator, benchmark reports and Prometheus metrics; measured on Ollama only so far ([results](docs/weeks/week-03.md)). Week 2: an OpenAI-compatible router streams tokens over SSE from any OpenAI-compatible server, on top of the Week 1 control plane, queue, worker pool and reconciler. Tested against Ollama; not yet run against vLLM on a GPU. With `INFERENCE_BACKEND=fake` everything except the router works without a model server.
+Week 5: the router sends each request to the replica with the fewest in flight, caps each replica at the model's `max_concurrency`, queues the rest and sheds what would wait too long with 503, and stops sending to failing replicas with a circuit breaker; measured on simulated replicas and Ollama ([results](docs/weeks/week-05.md)). Week 4: worker agents run next to model servers and heartbeat to the control plane, which places replicas across nodes, scales models to zero when idle and keeps a warm buffer when busy, and replaces replicas when a node or model server dies; tested on two Ollama servers on one laptop ([results](docs/weeks/week-04.md)). Week 3: a load generator, benchmark reports and Prometheus metrics; measured on Ollama only so far ([results](docs/weeks/week-03.md)). Week 2: an OpenAI-compatible router streams tokens over SSE from any OpenAI-compatible server, on top of the Week 1 control plane, queue, worker pool and reconciler. Tested against Ollama; not yet run against vLLM on a GPU. With `INFERENCE_BACKEND=fake` everything except the router works without a model server.
 
 ## Architecture
 
@@ -33,6 +33,8 @@ client ──▶  │ api         POST /models/{name}/jobs ──▶ jobs (queue
 - **Reconciler** is level-triggered and leader-elected with a Postgres advisory lock, so any number of instances can run the role safely.
 - **Nodes register themselves.** A worker agent heartbeats every 2 s with what it holds and gets back what to run. A node silent for `NODE_TIMEOUT` is lost and its replicas start elsewhere.
 - **Scale to zero.** A model with `min_replicas: 0` has no replicas after `idle_timeout_seconds` without requests. The next request waits while one starts. `buffer_replicas` keeps extra warm ones while it is busy.
+- **Overload.** The router sends each request to the replica with the fewest in flight, never more than the model's `max_concurrency`. The rest wait in order; a request that would wait past `ROUTER_QUEUE_TIMEOUT` is turned away at once with 503 and `Retry-After`. Shed jobs go back to the queue without using an attempt.
+- **Circuit breaker.** A replica that fails `ROUTER_BREAKER_FAILURES` times in a row gets nothing for a cooldown, then one probe request; the cooldown doubles each time the probe fails.
 - **Router** retries on another replica until one starts answering, never after. A stream that breaks ends with an error event and no `[DONE]`; a client that leaves cancels its generation.
 - **Idempotent submits** with an `Idempotency-Key` header.
 
@@ -42,6 +44,7 @@ client ──▶  │ api         POST /models/{name}/jobs ──▶ jobs (queue
 cmd/server        main: load config, build app, run
 cmd/migrate       applies migrations; the server never migrates on startup
 cmd/workeragent   runs next to a model server and registers it
+cmd/simengine     a simulated batching LLM server, for overload tests without a GPU
 internal/app          wires everything per role
 internal/handler      HTTP in/out; errors map to status codes in response.go
 internal/service      validation and business rules
@@ -53,7 +56,7 @@ internal/agent        worker agent: heartbeats, loads and unloads models
 internal/bench        load generator, statistics, HTML report (cmd/bench runs it)
 internal/metrics      Prometheus metrics
 internal/inference    engines for queued jobs (fake, OpenAI-compatible)
-internal/router       picks a replica, retries, reads its token stream
+internal/router       picks a replica, queues and sheds, circuit breakers, retries, reads its token stream
 internal/middleware   request ID, logging, panic recovery, CORS
 internal/database     Postgres, Redis, migrations
 ```
@@ -70,11 +73,11 @@ cp .env.agent.example .env.agent   # same AGENT_TOKEN as .env.local
 make agent       # registers your Ollama as a node
 ```
 
-`hf_repo` is the name the model server knows the model by. Or everything in containers with the fake backend, so no chat endpoint: `make stack`.
+`hf_repo` is the name the model server knows the model by. `max_concurrency` is how many requests one replica serves at once: set it to the engine's batch limit (`OLLAMA_NUM_PARALLEL`, vLLM's `max_num_seqs`). Or everything in containers with the fake backend, so no chat endpoint: `make stack`.
 
 ```bash
 curl -X POST localhost:8080/api/v1/models \
-  -d '{"name":"gemma","image":"ollama","hf_repo":"gemma:2b","min_replicas":0,"max_replicas":1}'
+  -d '{"name":"gemma","image":"ollama","hf_repo":"gemma:2b","min_replicas":0,"max_replicas":1,"max_concurrency":4}'
 
 curl -N -X POST localhost:8080/v1/chat/completions \
   -d '{"model":"gemma","stream":true,"messages":[{"role":"user","content":"hello"}]}'
@@ -95,7 +98,7 @@ curl localhost:8080/api/v1/jobs/1
 | POST | `/api/v1/models` | register a model |
 | GET | `/api/v1/models` | list models |
 | GET | `/api/v1/models/{name}` | get a model |
-| PATCH | `/api/v1/models/{name}` | change `min_replicas`, `max_replicas`, `buffer_replicas`, `idle_timeout_seconds` |
+| PATCH | `/api/v1/models/{name}` | change `min_replicas`, `max_replicas`, `buffer_replicas`, `idle_timeout_seconds`, `max_concurrency` |
 | GET | `/api/v1/models/{name}/replicas` | replicas and their status |
 | POST | `/api/v1/models/{name}/jobs` | submit `{prompt, max_tokens}`; 202 new, 200 idempotent repeat |
 | POST | `/v1/chat/completions` | OpenAI chat API, streaming or not; `router` role |
@@ -114,7 +117,7 @@ make test-integration   # plus queue, reconciler and migration tests against Pos
 make lint
 ```
 
-The integration tests check that 16 concurrent workers claiming 300 jobs never get the same job twice, idempotent submits, retry and failure accounting, ownership fencing, and lease expiry recovery. Reconciler tests run whole ticks with simulated nodes: placement, node loss, start timeouts, scale to zero, the warm buffer and draining.
+Router tests cover least outstanding against round robin, queue order, all three reasons to shed, waiting through a cold start, and the breaker opening, probing and closing. The integration tests check that 16 concurrent workers claiming 300 jobs never get the same job twice, idempotent submits, retry and failure accounting, ownership fencing, and lease expiry recovery. Reconciler tests run whole ticks with simulated nodes: placement, node loss, start timeouts, scale to zero, the warm buffer and draining.
 
 ## Benchmark
 

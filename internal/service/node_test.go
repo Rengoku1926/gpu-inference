@@ -37,3 +37,38 @@ func TestValidateHeartbeat(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateScaling(t *testing.T) {
+	n := func(v int) *int { return &v }
+	for _, tc := range []struct {
+		in model.Scaling
+		ok bool
+	}{
+		{model.Scaling{MaxConcurrency: n(1)}, true},
+		{model.Scaling{MaxConcurrency: n(MaxMaxConcurrency)}, true},
+		{model.Scaling{MaxConcurrency: n(0)}, false},
+		{model.Scaling{MaxConcurrency: n(MaxMaxConcurrency + 1)}, false},
+		{model.Scaling{MaxReplicas: n(MaxReplicas + 1)}, false},
+		{model.Scaling{IdleTimeoutSecs: n(0)}, false},
+	} {
+		err := validateScaling(tc.in)
+		if tc.ok != (err == nil) || (err != nil && !errors.Is(err, errs.ErrValidation)) {
+			t.Errorf("%+v: got %v", tc.in, err)
+		}
+	}
+}
+
+func TestApplyDefaults(t *testing.T) {
+	var s model.Scaling
+	applyDefaults(&s)
+	got := [5]int{*s.MinReplicas, *s.MaxReplicas, *s.BufferReplicas, *s.IdleTimeoutSecs, *s.MaxConcurrency}
+	if want := [5]int{0, 1, 0, 300, 8}; got != want {
+		t.Fatalf("min/max/buffer/idle/concurrency = %v, want %v", got, want)
+	}
+	four := 4
+	s = model.Scaling{MinReplicas: &four, MaxConcurrency: &four}
+	applyDefaults(&s)
+	if *s.MaxReplicas != 4 || *s.MaxConcurrency != 4 {
+		t.Fatalf("max_replicas %d, max_concurrency %d: given values and min must be kept", *s.MaxReplicas, *s.MaxConcurrency)
+	}
+}

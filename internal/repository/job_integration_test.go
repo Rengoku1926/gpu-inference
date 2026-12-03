@@ -44,7 +44,7 @@ func setup(t *testing.T) (*pgxpool.Pool, *repository.JobRepository, *model.Model
 
 	m, err := repository.NewModelRepository(pool).Create(ctx, model.CreateModelInput{
 		Name: "test-model", Image: "img", HFRepo: "org/repo", Scaling: model.Scaling{
-			MinReplicas: ptr(0), MaxReplicas: ptr(0), BufferReplicas: ptr(0), IdleTimeoutSecs: ptr(300),
+			MinReplicas: ptr(0), MaxReplicas: ptr(0), BufferReplicas: ptr(0), IdleTimeoutSecs: ptr(300), MaxConcurrency: ptr(4),
 		},
 	})
 	if err != nil {
@@ -182,6 +182,49 @@ func TestExpiredLeasesAreRequeuedAndOldOwnerIsFenced(t *testing.T) {
 	}
 	if next, _ := jobs.Claim(ctx, "new-worker"); next == nil || next.ID != j.ID {
 		t.Fatal("requeued job was not claimable again")
+	}
+}
+
+// A job put back because the model was overloaded keeps its attempt and
+// can't be claimed again until the delay is over.
+func TestReleaseKeepsTheAttemptAndDelays(t *testing.T) {
+	_, jobs, m := setup(t)
+	ctx := context.Background()
+	enqueue(t, jobs, m.ID, 3)
+
+	j, _ := jobs.Claim(ctx, "w1")
+	if err := jobs.Release(ctx, j.ID, "w1", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if next, _ := jobs.Claim(ctx, "w2"); next != nil {
+		t.Fatal("claimed before the delay was over")
+	}
+	got, _ := jobs.GetByID(ctx, j.ID)
+	if got.Attempts != 0 || got.Status != model.JobStatusQueued {
+		t.Fatalf("attempts %d status %s, want 0 and queued", got.Attempts, got.Status)
+	}
+	if err := jobs.Release(ctx, j.ID, "w1", 0); !errors.Is(err, errs.ErrLeaseLost) {
+		t.Fatalf("releasing a job it no longer holds: want ErrLeaseLost, got %v", err)
+	}
+}
+
+func TestMaxConcurrencyIsStoredAndUpdated(t *testing.T) {
+	pool, _, m := setup(t)
+	ctx := context.Background()
+	models := repository.NewModelRepository(pool)
+	if m.MaxConcurrency != 4 {
+		t.Fatalf("created with %d, want 4", m.MaxConcurrency)
+	}
+	got, err := models.UpdateScaling(ctx, m.Name, model.Scaling{MaxConcurrency: ptr(64)})
+	if err != nil || got.MaxConcurrency != 64 {
+		t.Fatalf("update: %v, max_concurrency %d", err, got.MaxConcurrency)
+	}
+	got, err = models.UpdateScaling(ctx, m.Name, model.Scaling{BufferReplicas: ptr(1)})
+	if err != nil || got.MaxConcurrency != 64 {
+		t.Fatalf("updating another field changed it to %d (%v)", got.MaxConcurrency, err)
+	}
+	if _, err := models.UpdateScaling(ctx, m.Name, model.Scaling{MaxConcurrency: ptr(0)}); !errors.Is(err, errs.ErrValidation) {
+		t.Fatalf("0 must be rejected by the database too, got %v", err)
 	}
 }
 

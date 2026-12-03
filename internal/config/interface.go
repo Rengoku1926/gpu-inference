@@ -82,12 +82,25 @@ const (
 	BackendOpenAI = "openai" // any OpenAI-compatible server: vLLM, Ollama
 )
 
+// How the router picks a replica.
+const (
+	PolicyLeastOutstanding = "least_outstanding"
+	PolicyRoundRobin       = "round_robin"
+)
+
 type InferenceConfig struct {
 	Backend        string
 	Headers        map[string]string // sent to model servers; may hold secrets, don't log
 	StartTimeout   time.Duration
 	IdleTimeout    time.Duration
 	RequestTimeout time.Duration
+
+	// Overload handling in the router; see internal/router/balance.go.
+	Policy          string // least_outstanding | round_robin
+	MaxQueue        int
+	QueueTimeout    time.Duration
+	BreakerFailures int
+	BreakerCooldown time.Duration
 }
 
 // FakeConfig tunes the stand-in engine and simulated nodes (INFERENCE_BACKEND=fake).

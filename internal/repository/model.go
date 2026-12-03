@@ -23,23 +23,23 @@ func NewModelRepository(pool *pgxpool.Pool) *ModelRepository {
 }
 
 const modelColumns = `id, name, image, hf_repo, min_replicas, max_replicas, buffer_replicas,
-	idle_timeout_seconds, desired_replicas, last_active_at, created_at, updated_at`
+	idle_timeout_seconds, max_concurrency, desired_replicas, last_active_at, created_at, updated_at`
 
 func scanModel(row pgx.Row) (*model.Model, error) {
 	m := &model.Model{}
 	err := row.Scan(&m.ID, &m.Name, &m.Image, &m.HFRepo, &m.MinReplicas, &m.MaxReplicas, &m.BufferReplicas,
-		&m.IdleTimeoutSecs, &m.DesiredReplicas, &m.LastActiveAt, &m.CreatedAt, &m.UpdatedAt)
+		&m.IdleTimeoutSecs, &m.MaxConcurrency, &m.DesiredReplicas, &m.LastActiveAt, &m.CreatedAt, &m.UpdatedAt)
 	return m, err
 }
 
 // Create expects every scaling field to be set.
 func (r *ModelRepository) Create(ctx context.Context, in model.CreateModelInput) (*model.Model, error) {
-	query := `INSERT INTO models (name, image, hf_repo, min_replicas, max_replicas, buffer_replicas, idle_timeout_seconds, desired_replicas)
-	          VALUES ($1, $2, $3, $4, $5, $6, $7, $4)
+	query := `INSERT INTO models (name, image, hf_repo, min_replicas, max_replicas, buffer_replicas, idle_timeout_seconds, max_concurrency, desired_replicas)
+	          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $4)
 	          RETURNING ` + modelColumns
 
 	m, err := scanModel(r.pool.QueryRow(ctx, query, in.Name, in.Image, in.HFRepo,
-		*in.MinReplicas, *in.MaxReplicas, *in.BufferReplicas, *in.IdleTimeoutSecs))
+		*in.MinReplicas, *in.MaxReplicas, *in.BufferReplicas, *in.IdleTimeoutSecs, *in.MaxConcurrency))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
@@ -71,18 +71,21 @@ func (r *ModelRepository) UpdateScaling(ctx context.Context, name string, s mode
 	            max_replicas = coalesce($3, max_replicas),
 	            buffer_replicas = coalesce($4, buffer_replicas),
 	            idle_timeout_seconds = coalesce($5, idle_timeout_seconds),
+	            max_concurrency = coalesce($6, max_concurrency),
 	            updated_at = now()
 	          WHERE name = $1
 	          RETURNING ` + modelColumns
 
-	m, err := scanModel(r.pool.QueryRow(ctx, query, name, s.MinReplicas, s.MaxReplicas, s.BufferReplicas, s.IdleTimeoutSecs))
+	m, err := scanModel(r.pool.QueryRow(ctx, query, name, s.MinReplicas, s.MaxReplicas, s.BufferReplicas, s.IdleTimeoutSecs, s.MaxConcurrency))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return nil, fmt.Errorf("%w: model %q", errs.ErrNotFound, name)
-		case errors.As(err, &pgErr) && pgErr.Code == "23514": // check_violation
+		case errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "models_replica_bounds":
 			return nil, fmt.Errorf("%w: min_replicas must not exceed max_replicas", errs.ErrValidation)
+		case errors.As(err, &pgErr) && pgErr.Code == "23514": // check_violation
+			return nil, fmt.Errorf("%w: a value is out of range (%s)", errs.ErrValidation, pgErr.ConstraintName)
 		}
 		return nil, fmt.Errorf("update model %q: %w", name, err)
 	}

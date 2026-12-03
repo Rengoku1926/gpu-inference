@@ -28,6 +28,8 @@ build:
 	go build -o bin/server ./cmd/server
 	go build -o bin/migrate ./cmd/migrate
 	go build -o bin/workeragent ./cmd/workeragent
+	go build -o bin/simengine ./cmd/simengine
+	go build -o bin/bench ./cmd/bench
 
 test: ## unit tests (integration tests skip without a database)
 	go test -race ./...

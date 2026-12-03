@@ -21,7 +21,8 @@ type Queue interface {
 	ExtendLease(ctx context.Context, id int64, workerID string) error
 	Complete(ctx context.Context, id int64, workerID string, result []byte) error
 	Fail(ctx context.Context, id int64, workerID, errMsg string, retryIn time.Duration) (model.JobStatus, error)
-	Release(ctx context.Context, id int64, workerID string) error
+	// Release puts a job back without counting the attempt, to run after a delay.
+	Release(ctx context.Context, id int64, workerID string, after time.Duration) error
 }
 
 // Engine runs one job. See the inference package for implementations.
@@ -183,11 +184,22 @@ func (p *Pool) process(ctx context.Context, job *model.Job) {
 
 	case ctx.Err() != nil:
 		// Shutdown forced us to stop; not the job's fault.
-		if err := p.queue.Release(writeCtx, job.ID, p.cfg.WorkerID); err != nil {
+		if err := p.queue.Release(writeCtx, job.ID, p.cfg.WorkerID, 0); err != nil {
 			log.Error().Err(err).Msg("failed to release job on shutdown")
 			return
 		}
 		log.Warn().Msg("job released back to queue on shutdown")
+
+	case errors.Is(runErr, errs.ErrOverloaded):
+		// Shed before it reached a replica: the job did nothing wrong, so it
+		// keeps its attempts. Nobody is watching a job, which makes it the
+		// cheapest request to put off while users wait.
+		retryIn := Backoff(1, p.cfg.BackoffBase, p.cfg.BackoffMax)
+		if err := p.queue.Release(writeCtx, job.ID, p.cfg.WorkerID, retryIn); err != nil {
+			log.Error().Err(err).Msg("failed to put back a shed job")
+			return
+		}
+		log.Info().Dur("retry_in", retryIn).Msg("model overloaded, job put back")
 
 	default:
 		if errors.Is(runErr, context.DeadlineExceeded) {

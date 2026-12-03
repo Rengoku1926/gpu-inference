@@ -54,6 +54,7 @@ type Stream struct {
 	timer   *time.Timer
 	stalled atomic.Bool
 	done    bool
+	err     error // why it ended, if not with [DONE]
 }
 
 // NewStream reads events from body. cancel must unblock a pending read; it is
@@ -73,6 +74,14 @@ func NewStream(body io.Reader, idle time.Duration, cancel context.CancelFunc) *S
 // Next returns the next event. The stream ends with an event that has Done
 // set; any other ending is an error.
 func (s *Stream) Next() (Event, error) {
+	ev, err := s.next()
+	if err != nil {
+		s.err = err
+	}
+	return ev, err
+}
+
+func (s *Stream) next() (Event, error) {
 	s.timer.Reset(s.idle)
 	defer s.timer.Stop()
 

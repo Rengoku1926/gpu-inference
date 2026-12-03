@@ -24,7 +24,10 @@ const MaxReplicas = 64
 const (
 	DefaultMaxReplicas = 1
 	DefaultIdleTimeout = 300
-	MaxIdleTimeout     = 7 * 24 * 3600
+	// A small batch: right for Ollama, low for vLLM, which batches far more.
+	DefaultMaxConcurrency = 8
+	MaxMaxConcurrency     = 1024
+	MaxIdleTimeout        = 7 * 24 * 3600
 )
 
 type ModelService struct {
@@ -46,15 +49,7 @@ func (s *ModelService) RegisterModel(ctx context.Context, in model.CreateModelIn
 	in.Image = strings.TrimSpace(in.Image)
 	in.HFRepo = strings.TrimSpace(in.HFRepo)
 
-	setDefault := func(p **int, v int) {
-		if *p == nil {
-			*p = &v
-		}
-	}
-	setDefault(&in.MinReplicas, 0)
-	setDefault(&in.MaxReplicas, max(DefaultMaxReplicas, *in.MinReplicas))
-	setDefault(&in.BufferReplicas, 0)
-	setDefault(&in.IdleTimeoutSecs, DefaultIdleTimeout)
+	applyDefaults(&in.Scaling)
 
 	switch {
 	case !validModelName.MatchString(in.Name):
@@ -106,8 +101,22 @@ func (s *ModelService) UpdateModel(ctx context.Context, name string, in model.Sc
 		return nil, err
 	}
 	s.logger.Info().Str("name", m.Name).Int("min_replicas", m.MinReplicas).Int("max_replicas", m.MaxReplicas).
-		Int("buffer_replicas", m.BufferReplicas).Int("idle_timeout_seconds", m.IdleTimeoutSecs).Msg("scaling updated")
+		Int("buffer_replicas", m.BufferReplicas).Int("idle_timeout_seconds", m.IdleTimeoutSecs).Int("max_concurrency", m.MaxConcurrency).Msg("scaling updated")
 	return m, nil
+}
+
+// applyDefaults fills in what a new model left out.
+func applyDefaults(in *model.Scaling) {
+	setDefault := func(p **int, v int) {
+		if *p == nil {
+			*p = &v
+		}
+	}
+	setDefault(&in.MinReplicas, 0)
+	setDefault(&in.MaxReplicas, max(DefaultMaxReplicas, *in.MinReplicas))
+	setDefault(&in.BufferReplicas, 0)
+	setDefault(&in.IdleTimeoutSecs, DefaultIdleTimeout)
+	setDefault(&in.MaxConcurrency, DefaultMaxConcurrency)
 }
 
 func validateScaling(in model.Scaling) error {
@@ -118,6 +127,9 @@ func validateScaling(in model.Scaling) error {
 	}
 	if v := in.IdleTimeoutSecs; v != nil && (*v < 1 || *v > MaxIdleTimeout) {
 		return fmt.Errorf("%w: idle_timeout_seconds must be between 1 and %d", errs.ErrValidation, MaxIdleTimeout)
+	}
+	if v := in.MaxConcurrency; v != nil && (*v < 1 || *v > MaxMaxConcurrency) {
+		return fmt.Errorf("%w: max_concurrency must be between 1 and %d", errs.ErrValidation, MaxMaxConcurrency)
 	}
 	return nil
 }

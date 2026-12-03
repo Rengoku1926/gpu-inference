@@ -93,7 +93,7 @@ func (q *memQueue) Fail(_ context.Context, id int64, workerID, errMsg string, _ 
 	return j.Status, nil
 }
 
-func (q *memQueue) Release(_ context.Context, id int64, workerID string) error {
+func (q *memQueue) Release(_ context.Context, id int64, workerID string, _ time.Duration) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	j, err := q.owned(id, workerID)
@@ -264,6 +264,29 @@ func TestPoolReleasesJobsWhenDrainTimesOut(t *testing.T) {
 		if j.Attempts != 0 {
 			t.Errorf("job %d: released job should not use up an attempt, got %d", id, j.Attempts)
 		}
+	}
+}
+
+// shedEngine is a model that is always overloaded.
+type shedEngine struct{ calls atomic.Int64 }
+
+func (e *shedEngine) Generate(context.Context, *model.Job) ([]byte, error) {
+	e.calls.Add(1)
+	return nil, fmt.Errorf("model is overloaded: %w", errs.ErrOverloaded)
+}
+
+// Being shed is not the job's fault: it goes back to the queue as often as
+// it takes, without ever using up its attempts.
+func TestPoolPutsBackShedJobsWithoutUsingAttempts(t *testing.T) {
+	q := newMemQueue(1, 2)
+	eng := &shedEngine{}
+	p := NewPool(testConfig(), q, eng, zerolog.Nop())
+
+	runPool(t, p, func() bool { return eng.calls.Load() >= 5 })
+
+	j := q.jobs[1]
+	if j.Status == model.JobStatusFailed || j.Attempts > 1 {
+		t.Fatalf("after %d sheds: status %s, attempts %d", eng.calls.Load(), j.Status, j.Attempts)
 	}
 }
 

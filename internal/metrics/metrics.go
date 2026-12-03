@@ -27,6 +27,7 @@ const (
 	OutcomeCut        = "cut"      // failed after tokens were sent
 	OutcomeRejected   = "rejected" // the request was at fault
 	OutcomeNoReplica  = "no_replica"
+	OutcomeShed       = "shed" // turned away by admission control
 	OutcomeError      = "error"
 )
 
@@ -55,9 +56,43 @@ func (r *Replicas) ReplicaReady(rep *model.Replica, loadMs int64) {
 	r.Load.WithLabelValues().Observe(float64(loadMs) / 1000)
 }
 
+// Router measures admission control. Methods do nothing on a nil *Router,
+// so tests can leave it out.
+type Router struct {
+	depth    *prometheus.GaugeVec
+	wait     *prometheus.HistogramVec
+	shed     *prometheus.CounterVec
+	breakers *prometheus.CounterVec
+}
+
+func (r *Router) QueueDepth(model string, n int) {
+	if r != nil {
+		r.depth.WithLabelValues(model).Set(float64(n))
+	}
+}
+
+func (r *Router) QueueWait(model string, d time.Duration) {
+	if r != nil {
+		r.wait.WithLabelValues(model).Observe(d.Seconds())
+	}
+}
+
+func (r *Router) Shed(model, reason string) {
+	if r != nil {
+		r.shed.WithLabelValues(model, reason).Inc()
+	}
+}
+
+func (r *Router) Breaker(to string) {
+	if r != nil {
+		r.breakers.WithLabelValues(to).Inc()
+	}
+}
+
 type Metrics struct {
 	Chat     Chat
 	Replicas Replicas
+	Router   Router
 	registry *prometheus.Registry
 	logger   zerolog.Logger
 }
@@ -88,6 +123,21 @@ func New(pool *pgxpool.Pool, logger zerolog.Logger) *Metrics {
 				Name: "gpu_chat_upstream_retries_total", Help: "Extra attempts needed before a replica answered.",
 			}, []string{"model"}),
 		},
+		Router: Router{
+			depth: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+				Name: "gpu_router_queue_depth", Help: "Requests waiting for a free slot on a replica.",
+			}, []string{"model"}),
+			wait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+				Name: "gpu_router_queue_wait_seconds", Help: "How long requests that had to wait waited for a slot.",
+				Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2, 3, 5, 10, 20, 30, 60},
+			}, []string{"model"}),
+			shed: prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "gpu_router_shed_total", Help: "Requests turned away before reaching a replica, by reason.",
+			}, []string{"model", "reason"}),
+			breakers: prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "gpu_router_breaker_transitions_total", Help: "Replica circuit breakers opening and closing.",
+			}, []string{"to"}),
+		},
 		Replicas: Replicas{
 			Start: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 				Name: "gpu_replica_start_seconds", Help: "From a replica being added to it serving: the cold start.",
@@ -103,6 +153,7 @@ func New(pool *pgxpool.Pool, logger zerolog.Logger) *Metrics {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.Chat.Requests, m.Chat.InFlight, m.Chat.TTFT, m.Chat.TPOT, m.Chat.Chunks, m.Chat.Retries, m.Replicas.Start, m.Replicas.Load,
+		m.Router.depth, m.Router.wait, m.Router.shed, m.Router.breakers,
 	)
 	if pool != nil {
 		m.registry.MustRegister(&stateCollector{pool: pool, logger: m.logger})

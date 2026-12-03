@@ -395,3 +395,50 @@ func TestEngineRejectsCutStream(t *testing.T) {
 		t.Fatalf("err = %v, a partial answer must not complete the job", err)
 	}
 }
+
+// A shed request gets 503 with Retry-After, in the OpenAI error shape, so
+// clients back off and retry instead of treating it as a failure.
+func TestShedRequestGets503WithRetryAfter(t *testing.T) {
+	release := make(chan struct{})
+	up := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		send(w, "hold")
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		sendDone(w)
+	})
+	defer close(release)
+	s := store{max: 1, endpoints: []string{up}} // max_concurrency 0 means 1
+	rt := router.New(router.Config{
+		StartTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxQueue: 1,
+	}, s, s, s, zerolog.Nop())
+	url := serve(t, rt)
+
+	holding := make(chan struct{})
+	go func() { // takes the only slot
+		resp, err := http.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(streamBody))
+		if err == nil {
+			defer resp.Body.Close()
+			resp.Body.Read(make([]byte, 64))
+		}
+		close(holding)
+		<-release
+	}()
+	<-holding
+	go http.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(streamBody)) // queued
+	time.Sleep(100 * time.Millisecond)
+
+	resp, err := http.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(streamBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got struct {
+		Error struct{ Type string } `json:"error"`
+	}
+	json.NewDecoder(resp.Body).Decode(&got)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" || got.Error.Type != "overloaded_error" {
+		t.Fatalf("status %d, Retry-After %q, type %q", resp.StatusCode, resp.Header.Get("Retry-After"), got.Error.Type)
+	}
+}

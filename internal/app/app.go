@@ -75,6 +75,13 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 			IdleTimeout:    cfg.Inference.IdleTimeout,
 			RequestTimeout: cfg.Inference.RequestTimeout,
 			Headers:        cfg.Inference.Headers,
+
+			Policy:          router.Policy(cfg.Inference.Policy),
+			MaxQueue:        cfg.Inference.MaxQueue,
+			QueueTimeout:    cfg.Inference.QueueTimeout,
+			BreakerFailures: cfg.Inference.BreakerFailures,
+			BreakerCooldown: cfg.Inference.BreakerCooldown,
+			Metrics:         &metric.Router,
 		}, modelRepo, replicaRepo, modelRepo, logger)
 		engine = inference.NewOpenAIEngine(rt)
 		if cfg.HasRole(config.RoleRouter) {
