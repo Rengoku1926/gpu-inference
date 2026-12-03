@@ -8,7 +8,7 @@
 | Admission control | per model `max_concurrency`, router queue | done |
 | Load shedding | queue full, predicted wait, queue timeout → 503 + `Retry-After` | done |
 | Circuit breaking | per replica breaker in the router | done |
-| Push past the knee, watch p99 break | simulated replicas and Ollama | done, **not on a GPU** |
+| Push past the knee, watch p99 break | simulated replicas, Ollama, vLLM on a Modal A10 | done |
 
 How it fits together:
 
@@ -52,7 +52,7 @@ What it shows:
 2. **Admission with a long queue timeout changes little.** With `max_concurrency` equal to the engine's batch, requests wait in the router instead of inside the engine. In theory that helps, because a request waiting in the router takes whichever replica frees first instead of being committed to one; here the difference (p99 3.7 s against 3.9 s at 4/s) is too small to tell from noise. Nothing was shed: no wait passed 5 s.
 3. **The queue timeout is the tail.** With 1 s, p99 TTFT stayed under a second at every rate, for 7–8% shed at 4 and 6/s. Users told "busy, retry in 1 s" at once, instead of a 4–7 s wait. Goodput went up: the requests that were kept met the SLO.
 
-So the knob that sets p99 under overload is `ROUTER_QUEUE_TIMEOUT`, and it should sit near the TTFT target. The default stays 5 s until the GPU numbers say otherwise.
+So the knob that sets p99 under overload is `ROUTER_QUEUE_TIMEOUT`, and it should sit near the TTFT target. Results 3 checks this on a GPU.
 
 Reports: `make build && ./bin/bench report …` over `results/week5/*.json` (kept out of git), `routing.html` and `admission.html`.
 
@@ -66,6 +66,44 @@ Two `ollama serve` (ports 11435, 11436, `OLLAMA_NUM_PARALLEL=1`), `max_concurren
 | Same burst again | 2 served. **9 got 503 `predicted_wait` in 30 ms.** 1 was let in to wait (predicted 1.8 s), but both slots freed together at 3.5 s, so it was shed at 3 s |
 | Killed one Ollama, then 20 requests one after another | **All 20 succeeded.** The first 3 tried the dead replica and retried at once (~0.1 s each). **Breaker opened 0.77 s after the kill**; no request went there after. The agent's health check reported it failed 1.2 s later |
 | Started that Ollama again | New replica ready in 4 s; two requests at once went one to each node |
+
+## Results 3: vLLM on one Modal A10 (3 Dec, evening)
+
+Qwen2.5-7B-Instruct in bf16, vLLM 0.21, `max_num_seqs` 64, `max_model_len` 4096, one A10 on Modal (us-east). The control plane, router and bench ran on the laptop in India, so **every request carries about 0.3–0.4 s of network**: 270 ms round trip, and a single request's TTFT was ~400 ms with nothing else running. All runs: 256 token prompts, exactly 128 output tokens (`-ignore-eos`), 128 requests per point. SLO for goodput: TTFT ≤ 1 s, TPOT ≤ 50 ms.
+
+**Capacity** (closed loop, router limit 1024, so vLLM alone decides):
+
+| Clients | TTFT p50 / p99, ms | TPOT p50, ms | Output tok/s |
+|---|---|---|---|
+| 4 | 568 / 608 | 32.9 | 108 |
+| 16 | 982 / 1,303 | 36.2 | 367 |
+| 32 | 1,506 / 2,325 | 38.9 | 624 |
+| 64 | 2,475 / 4,286 | 50.5 | 905 |
+| 96 | 2,964 / **11,039** | 60.1 | 927 |
+
+Throughput stops growing at 64, vLLM's batch limit: past it requests wait inside vLLM, where the router can't see them (p99 11 s at 96). TPOT grows with the batch: 33 ms alone, 50 ms at 64, the SLO's edge. The KV cache holds 79,680 tokens, so 64 requests of 384 tokens fit easily; long contexts would not (19 of 4,096 tokens).
+
+**Admission** (open loop, Poisson):
+
+| Rate | 64, 5 s queue: TTFT p99 / TPOT / goodput | 32, 1 s queue: TTFT p99 / TPOT / goodput / shed |
+|---|---|---|
+| 3/s | 655 ms / 42.1 / 2.97 | 672 ms / 42.1 / 2.97 / 0 |
+| 5/s | 747 ms / 50.3 / 1.89 | 1,395 ms / 46.1 / **3.27** / 18 of 128 |
+| 7/s | 2,507 ms / 61.4 / 0.48 | 1,587 ms / 46.4 / **3.31** / 38 |
+| 9/s | 4,313 ms / 63.6 / **0** | 1,547 ms / 45.1 / **3.01** / 62 |
+
+Sheds: 73 `predicted_wait`, 45 `queue_timeout`. With a limit of 64 nothing was ever shed: vLLM took every request, the batch grew, and TPOT went over 50 ms for everyone. At 9/s not one request met the SLO.
+
+What it shows:
+
+1. **On a GPU, `max_concurrency` is a latency knob, not only a safety limit.** The batch size sets TPOT. Capping it at 32, half of what vLLM allows, kept TPOT at 45–46 ms at every rate; the requests shed are the price. Goodput at 7/s went from 0.48 to 3.31 requests/s.
+2. **Below capacity it costs nothing.** At 3/s the two setups are the same to the millisecond.
+3. **The 1 s queue timeout plus the network is the TTFT tail:** p99 1.4–1.6 s, over the 1 s SLO. From India the timeout would have to be ~0.5 s to meet it; next to the GPU, 1 s would.
+4. **Shedding near capacity is blunt.** At 5/s, 14% were turned away while the 64 setup still served everyone, if slowly. Which is right depends on the SLO; this one says 32.
+
+So for this model on an A10: `max_concurrency` 32 and `ROUTER_QUEUE_TIMEOUT` 1 s. Reports: `results/week5/gpu/capacity.html`, `admission.html` (kept out of git).
+
+Cold start, the first ever (weights not cached): 210 s from the first request to ready. Weights download 53 s, `torch.compile` 20 s, and 82 s with nothing in vLLM's logs between the warm-up run and CUDA graph capture. Week 6 takes it apart.
 
 ## Tests
 
@@ -81,7 +119,7 @@ Two `ollama serve` (ports 11435, 11436, `OLLAMA_NUM_PARALLEL=1`), `max_concurren
 
 ## Limits
 
-- **No GPU yet.** The curves come from a model of an engine. Saturday's vLLM run decides the real `max_concurrency` and queue timeout.
+- **One GPU, far away.** The vLLM numbers come from one A10 seen from India, so 0.3–0.4 s of every TTFT is network; one replica means routing policy didn't matter there.
 - **Each router instance counts only its own requests.** With several instances, each believes it alone uses a replica: two instances with `max_concurrency` 8 can send 16. Sharing counts (Redis) or giving each instance a share is for when there is more than one.
 - **One sample per point.** 150 requests is enough for a rough p99, not a precise one. The gap between round robin and least outstanding is large enough to trust; the 3.7 s vs 3.9 s gap is not.
 - **The wait prediction assumes slots free one at a time.** When they free together it guesses short, and the request is shed at the timeout instead of at once.
