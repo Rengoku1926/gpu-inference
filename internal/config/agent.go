@@ -18,9 +18,10 @@ type AgentConfig struct {
 	ControlPlaneURL string
 	Token           string
 	Name            string
-	Endpoint        string // what the router calls
-	Runtime         string // ollama | openai
-	RuntimeURL      string // what the agent calls; defaults to Endpoint
+	Endpoint        string   // what the router calls
+	Runtime         string   // ollama | openai
+	RuntimeURL      string   // what the agent calls; defaults to Endpoint
+	Models          []string // if set, reported without asking the model server
 	Headers         map[string]string
 	Slots           int
 	Interval        time.Duration
@@ -47,6 +48,11 @@ func LoadAgent(path string) (*AgentConfig, error) {
 		HealthFailures:  getEnvInt("AGENT_HEALTH_FAILURES", 3),
 	}
 	c.RuntimeURL = strings.TrimRight(getEnv("AGENT_RUNTIME_URL", c.Endpoint), "/")
+	for _, m := range strings.Split(getEnv("AGENT_MODELS", ""), ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			c.Models = append(c.Models, m)
+		}
+	}
 	headers, err := ParseHeaders(getEnv("UPSTREAM_HEADERS", ""))
 	if err != nil {
 		return nil, fmt.Errorf("invalid config: UPSTREAM_HEADERS: %w", err)

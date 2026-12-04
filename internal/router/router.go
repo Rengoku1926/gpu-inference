@@ -71,10 +71,13 @@ type Router struct {
 	replicas ReplicaStore
 	activity Activity
 	touched  sync.Map // model ID -> time.Time of the last recorded use
-	gates    sync.Map // model ID -> *gate
-	client   *http.Client
-	next     atomic.Uint64 // whose turn it is
-	logger   zerolog.Logger
+	// How often use of a model is recorded at most, and how often a model
+	// with requests waiting or running is recorded as used.
+	touchEvery time.Duration
+	gates      sync.Map // model ID -> *gate
+	client     *http.Client
+	next       atomic.Uint64 // whose turn it is
+	logger     zerolog.Logger
 }
 
 func New(cfg Config, models ModelStore, replicas ReplicaStore, activity Activity, logger zerolog.Logger) *Router {
@@ -110,7 +113,33 @@ func New(cfg Config, models ModelStore, replicas ReplicaStore, activity Activity
 			// Following a redirect would leak the auth headers to another host.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		logger: logger.With().Str("component", "router").Logger(),
+		touchEvery: time.Second,
+		logger:     logger.With().Str("component", "router").Logger(),
+	}
+}
+
+func (r *Router) Name() string { return "router" }
+
+// Run keeps every model that has requests waiting or running marked as
+// used. A model is scaled down after idle_timeout_seconds without use, and
+// a request only counts as use when it arrives: one waiting for a cold
+// start longer than the idle timeout would see its replica removed while
+// it starts, and a long stream would lose its replica mid answer.
+func (r *Router) Run(ctx context.Context) error {
+	t := time.NewTicker(r.touchEvery / 2)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			r.gates.Range(func(id, g any) bool {
+				if g.(*gate).busy() {
+					r.touch(ctx, id.(int64))
+				}
+				return true
+			})
+		}
 	}
 }
 
@@ -317,11 +346,11 @@ func (r *Router) send(ctx context.Context, m *model.Model, body []byte) (*http.R
 	}
 }
 
-// touch records use of a model at most once a second, in the background so
-// it adds no latency.
+// touch records use of a model at most once every touchEvery, in the
+// background so it adds no latency.
 func (r *Router) touch(ctx context.Context, modelID int64) {
 	now := time.Now()
-	if last, ok := r.touched.Load(modelID); ok && now.Sub(last.(time.Time)) < time.Second {
+	if last, ok := r.touched.Load(modelID); ok && now.Sub(last.(time.Time)) < r.touchEvery {
 		return
 	}
 	r.touched.Store(modelID, now)

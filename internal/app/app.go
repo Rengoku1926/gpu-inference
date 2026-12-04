@@ -84,6 +84,7 @@ func New(ctx context.Context, cfg *config.Config, logger zerolog.Logger) (*App, 
 			Metrics:         &metric.Router,
 		}, modelRepo, replicaRepo, modelRepo, logger)
 		engine = inference.NewOpenAIEngine(rt)
+		workers = append(workers, rt) // keeps models in use from scaling down
 		if cfg.HasRole(config.RoleRouter) {
 			handlers.Chat = handler.NewChatHandler(rt, &metric.Chat)
 		}

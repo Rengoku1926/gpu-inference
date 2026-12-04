@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -55,7 +56,7 @@ func (c httpClient) do(ctx context.Context, method, path string, body, out any) 
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s %s: status %d: %.300s", method, path, resp.StatusCode, data)
+		return &StatusError{Method: method, Path: path, Status: resp.StatusCode, Body: string(data)}
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)
@@ -63,13 +64,30 @@ func (c httpClient) do(ctx context.Context, method, path string, body, out any) 
 	return nil
 }
 
+// StatusError is an answer from a server that was not 200 OK.
+type StatusError struct {
+	Method, Path string
+	Status       int
+	Body         string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s %s: status %d: %.300s", e.Method, e.Path, e.Status, e.Body)
+}
+
 // OpenAI is any OpenAI-compatible server that serves a fixed set of models,
 // such as vLLM. Loading is a one token request, which also proves the model
 // generates; unloading is not possible, so it does nothing.
-type OpenAI struct{ c httpClient }
+type OpenAI struct {
+	c httpClient
+	// While the server is starting, Load asks again this often. A
+	// serverless GPU (Modal) answers 503 until its container is up, which
+	// takes minutes.
+	retryEvery time.Duration
+}
 
 func NewOpenAI(base string, headers map[string]string) *OpenAI {
-	return &OpenAI{c: newHTTPClient(base, headers)}
+	return &OpenAI{c: newHTTPClient(base, headers), retryEvery: 2 * time.Second}
 }
 
 func (o *OpenAI) Models(ctx context.Context) ([]string, error) {
@@ -88,10 +106,38 @@ func (o *OpenAI) Models(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// Load waits for the server to start, then sends a one token request. The
+// agent's load timeout bounds the wait.
 func (o *OpenAI) Load(ctx context.Context, name string) error {
-	return o.c.do(ctx, http.MethodPost, "/v1/chat/completions", map[string]any{
-		"model": name, "max_tokens": 1, "messages": []map[string]string{{"role": "user", "content": "hi"}},
-	}, nil)
+	for {
+		err := o.c.do(ctx, http.MethodPost, "/v1/chat/completions", map[string]any{
+			"model": name, "max_tokens": 1, "messages": []map[string]string{{"role": "user", "content": "hi"}},
+		}, nil)
+		if err == nil || !starting(ctx, err) {
+			return err
+		}
+		t := time.NewTimer(o.retryEvery)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("server still starting: %w (%w)", ctx.Err(), err)
+		}
+	}
+}
+
+// starting reports whether err could mean the server is still coming up:
+// no connection yet, or a proxy in front saying there is nothing behind it.
+// Any other answer (400, 404, 500) is a real failure.
+func starting(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.Status == http.StatusBadGateway || se.Status == http.StatusServiceUnavailable || se.Status == http.StatusGatewayTimeout
+	}
+	return true // transport error: refused, reset, timed out
 }
 
 func (o *OpenAI) Loaded(ctx context.Context, name string) (bool, error) {
@@ -100,6 +146,18 @@ func (o *OpenAI) Loaded(ctx context.Context, name string) (bool, error) {
 }
 
 func (o *OpenAI) Unload(context.Context, string) error { return nil }
+
+// Fixed reports a fixed list of models instead of asking the server. Use it
+// for a server that starts a GPU on any request, such as one on Modal:
+// asking at every heartbeat would keep the GPU on, or start it, while no
+// replica needs it. The server is then only called to load a model and to
+// check one that is ready.
+type Fixed struct {
+	Runtime
+	Names []string
+}
+
+func (f Fixed) Models(context.Context) ([]string, error) { return slices.Clone(f.Names), nil }
 
 // Ollama loads models on demand and can unload them, which is what makes
 // scaling to zero free memory.

@@ -23,13 +23,14 @@ type stub struct {
 	mu       sync.Mutex
 	limit    int
 	replicas []*model.Replica
+	touches  atomic.Int64
 }
 
 func (s *stub) GetByName(_ context.Context, name string) (*model.Model, error) {
 	return &model.Model{ID: 1, Name: name, HFRepo: "org/repo", MaxReplicas: 4, MaxConcurrency: s.limit}, nil
 }
 
-func (s *stub) Touch(context.Context, int64, time.Time) error { return nil }
+func (s *stub) Touch(context.Context, int64, time.Time) error { s.touches.Add(1); return nil }
 
 func (s *stub) ListByModel(context.Context, int64, bool) ([]*model.Replica, error) {
 	s.mu.Lock()
@@ -753,5 +754,58 @@ func TestUnreachableReplicaReturnsItsSlot(t *testing.T) {
 	}
 	if rt.busy() != 0 {
 		t.Fatal("slot not returned after the replica refused the connection")
+	}
+}
+
+// A model must count as used while a request waits for its cold start or
+// streams, not only when the request arrives: otherwise a cold start longer
+// than the idle timeout scales down the replica it is waiting for.
+func TestModelInUseStaysActive(t *testing.T) {
+	s := &stub{limit: 4}
+	r := newTestRouter(s, Config{StartTimeout: 4 * time.Second})
+	r.touchEvery = 40 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	touchesDuring := func(d time.Duration) int64 {
+		before := s.touches.Load()
+		time.Sleep(d)
+		time.Sleep(20 * time.Millisecond) // touches are recorded in the background
+		return s.touches.Load() - before
+	}
+
+	// Cold: no replica yet, the request waits.
+	opened := make(chan *Response, 1)
+	go func() {
+		resp, err := r.Open(context.Background(), "m", true, body)
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- resp
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if n := touchesDuring(400 * time.Millisecond); n < 5 {
+		t.Fatalf("%d touches while waiting for a cold start, want about 10", n)
+	}
+
+	// Started: the request streams for as long as the replica holds it.
+	rp := newReplica(t, true)
+	s.set(rp.url)
+	resp := <-opened
+	if resp == nil {
+		t.FailNow()
+	}
+	if n := touchesDuring(400 * time.Millisecond); n < 5 {
+		t.Fatalf("%d touches while streaming, want about 10", n)
+	}
+
+	// Done: nothing waiting or running, so the idle clock may run.
+	rp.open()
+	finish(t, resp)
+	time.Sleep(100 * time.Millisecond)
+	if n := touchesDuring(400 * time.Millisecond); n != 0 {
+		t.Fatalf("%d touches with nothing to do, want 0", n)
 	}
 }

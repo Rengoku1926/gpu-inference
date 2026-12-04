@@ -27,6 +27,9 @@ func main() {
 	if cfg.Runtime == "openai" {
 		runtime = agent.NewOpenAI(cfg.RuntimeURL, cfg.Headers)
 	}
+	if len(cfg.Models) > 0 {
+		runtime = agent.Fixed{Runtime: runtime, Names: cfg.Models}
+	}
 	a := agent.New(agent.Config{
 		Name:           cfg.Name,
 		Endpoint:       cfg.Endpoint,

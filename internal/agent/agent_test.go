@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,5 +236,90 @@ func TestOllamaRuntime(t *testing.T) {
 	}
 	if ok, _ := o.Loaded(ctx, "a:1"); ok {
 		t.Fatal("still loaded")
+	}
+}
+
+// openAIServer answers chat requests with the given statuses in turn, the
+// last one from then on, and counts every request.
+func openAIServer(t *testing.T, statuses ...int) (*OpenAI, *atomic.Int64) {
+	t.Helper()
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(calls.Add(1))
+		status := statuses[min(n, len(statuses))-1]
+		if r.URL.Path == "/v1/models" {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, `{"data":[{"id":"m"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	o := NewOpenAI(srv.URL, nil)
+	o.retryEvery = 5 * time.Millisecond
+	return o, &calls
+}
+
+func TestOpenAILoadWaitsWhileServerStarts(t *testing.T) {
+	o, calls := openAIServer(t, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusOK)
+	if err := o.Load(context.Background(), "m"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("%d requests, want 4", calls.Load())
+	}
+}
+
+func TestOpenAILoadFailsAtOnceOnRealErrors(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusInternalServerError} {
+		o, calls := openAIServer(t, status)
+		err := o.Load(context.Background(), "m")
+		var se *StatusError
+		if !errors.As(err, &se) || se.Status != status || calls.Load() != 1 {
+			t.Fatalf("status %d: err %v after %d requests, want it at once", status, err, calls.Load())
+		}
+	}
+}
+
+func TestOpenAILoadGivesUpAtTheLoadTimeout(t *testing.T) {
+	o, calls := openAIServer(t, http.StatusServiceUnavailable)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	err := o.Load(ctx, "m")
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "503") || calls.Load() < 2 {
+		t.Fatalf("err %v after %d requests", err, calls.Load())
+	}
+}
+
+func TestOpenAILoadRetriesWhenNothingListens(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	o := NewOpenAI(srv.URL, nil)
+	o.retryEvery = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := o.Load(ctx, "m"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err %v, want it to keep trying until the deadline", err)
+	}
+}
+
+// A serverless GPU starts on any request. With a fixed model list the agent
+// must leave the server alone while it has nothing to run there.
+func TestFixedModelsLeaveAnIdleServerAlone(t *testing.T) {
+	o, calls := openAIServer(t, http.StatusOK)
+	c := &cp{}
+	start(t, Fixed{Runtime: o, Names: []string{"m"}}, c)
+	eventually(t, "ten heartbeats", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.beats >= 10 })
+	c.mu.Lock()
+	models := c.last.Models
+	c.mu.Unlock()
+	if strings.Join(models, ",") != "m" || calls.Load() != 0 {
+		t.Fatalf("reported %v after %d requests to the server, want [m] and none", models, calls.Load())
+	}
+
+	// Once it runs a replica, it loads and checks it as usual.
+	c.set(model.Assignment{ReplicaID: 1, Model: "m", Action: model.ActionRun})
+	eventually(t, "replica ready", func() bool { r, ok := c.state(1); return ok && r.State == model.ReplicaStateReady })
+	if calls.Load() == 0 {
+		t.Fatal("never loaded")
 	}
 }

@@ -92,6 +92,13 @@ func (r *Router) gateFor(modelID int64) *gate {
 	return g.(*gate)
 }
 
+// busy reports whether requests are waiting or running.
+func (g *gate) busy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.waiters) > 0 || len(g.inflight) > 0
+}
+
 // slot is a place on one replica, held until release.
 type slot struct {
 	rep      *model.Replica
